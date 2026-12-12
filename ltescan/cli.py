@@ -30,17 +30,27 @@ def parse_freq(s: str) -> float:
 
 
 def add_sdr_args(p):
-    g = p.add_argument_group("SDR (HackRF)")
-    g.add_argument("--driver", default="auto", choices=["auto", "hackrf_transfer", "soapy"])
-    g.add_argument("--lna", type=int, default=32, help="LNA/IF gain 0-40 dB (step 8)")
-    g.add_argument("--vga", type=int, default=30, help="VGA/baseband gain 0-62 dB (step 2)")
-    g.add_argument("--amp", action="store_true", help="enable the RF amplifier (+14 dB)")
-    g.add_argument("--serial", help="HackRF serial number")
+    g = p.add_argument_group("SDR (HackRF One, USRP B200/B210)")
+    g.add_argument("--driver", default="auto", choices=["auto", "hackrf_transfer", "soapy", "uhd"],
+                   help="auto: an attached HackRF, else an attached USRP B2xx; uhd: USRP "
+                        "B200/B210 or a clone (SoapySDR + SoapyUHD); soapy: HackRF through "
+                        "SoapySDR, or any device given with --device-args")
+    g.add_argument("--lna", type=int, default=32, help="HackRF LNA/IF gain 0-40 dB (step 8)")
+    g.add_argument("--vga", type=int, default=30, help="HackRF VGA/baseband gain 0-62 dB (step 2)")
+    g.add_argument("--amp", action="store_true", help="HackRF: enable the RF amplifier (+14 dB)")
+    g.add_argument("--gain", type=float,
+                   help="USRP / other SoapySDR devices: overall RX gain in dB (B210: 0-76, "
+                        "default 70%% of the range)")
+    g.add_argument("--antenna", help="USRP: RX port (RX2 or TX/RX, default RX2)")
+    g.add_argument("--channel", type=int, default=0, help="USRP B210: RX channel 0 (A) or 1 (B)")
+    g.add_argument("--device-args", metavar="ARGS",
+                   help="SoapySDR device arguments, e.g. driver=uhd,serial=31B92DD")
+    g.add_argument("--serial", help="device serial number")
     g.add_argument("--hackrf-transfer", metavar="PATH",
                    help="path to hackrf_transfer (default: $HACKRF_TRANSFER, PATH, then the usual "
                         "install locations such as PothosSDR or radioconda)")
     g.add_argument("--ppm", type=float, default=0.0,
-                   help="known HackRF clock error in ppm (tuning correction)")
+                   help="known receiver clock error in ppm (tuning correction)")
 
 
 def add_file_args(p):
@@ -76,10 +86,24 @@ def make_exporter(a):
 def open_source(a):
     from .sdr import open_sdr
     try:
-        return open_sdr(a.driver, exe=a.hackrf_transfer, lna=a.lna, vga=a.vga, amp=a.amp,
-                        serial=a.serial, ppm=a.ppm)
+        src = open_sdr(a.driver, exe=a.hackrf_transfer, lna=a.lna, vga=a.vga, amp=a.amp,
+                       serial=a.serial, ppm=a.ppm, gain=a.gain, antenna=a.antenna,
+                       channel=a.channel, device_args=a.device_args)
     except RuntimeError as e:
         raise SystemExit(f"error: {e}")
+    log(f"receiver: {src.describe()}")
+    rate = getattr(a, "rate", None)
+    if rate and rate > src.max_rate:
+        raise SystemExit(f"error: {rate / 1e6:g} Msps is above this receiver's maximum "
+                         f"({src.max_rate / 1e6:g} Msps)")
+    return src
+
+
+def _wide_rate(src) -> float:
+    """Sample rate for 15/20 MHz LTE cells: the native 30.72 Msps when the
+    receiver can (USRP B2xx), else 20 Msps (HackRF; the outermost subcarriers
+    then sit on the filter slope)."""
+    return 30.72e6 if src.max_rate >= 30.72e6 else 20e6
 
 
 def load_file(a, duration=None):
@@ -132,7 +156,8 @@ def cmd_record(a):
     t_start = time.time()
     cap = src.capture(fc, a.rate, n, bb_filter=a.bw or 0.75 * a.rate)
     write_iq(a.out, cap.x, cap.fs, cap.fc,
-             extra={"ppm_correction": a.ppm, "start_time": t_start})
+             extra={"ppm_correction": a.ppm, "start_time": t_start,
+                    "receiver": src.describe()})
     p = 10 * np.log10(np.mean(np.abs(cap.x) ** 2) + 1e-20)
     peak = np.max(np.abs(np.concatenate([cap.x.real, cap.x.imag])))
     log(f"saved {a.out} ({len(cap.x)} samples), power {p:.1f} dBFS, peak {peak:.2f}"
@@ -222,13 +247,15 @@ def cmd_cell(a):
         kw = dict(on_pdu=ex, decode_rar=not a.no_rar, decode_paging=a.paging)
         rep = rx.analyze(cell, decode_sib=not a.no_sib, rnti_discovery=a.rnti,
                          max_subframes=a.max_subframes, **kw)
-        # live capture too narrow for this cell: recapture once at 20 Msps
-        if (live and rep.mib and rep.mib.n_rb * 180e3 > 0.8 * fs and fs < 20e6
+        # live capture too narrow for this cell: recapture once, wider
+        wide = _wide_rate(src) if live else fs
+        if (live and rep.mib and rep.mib.n_rb * 180e3 > 0.8 * fs and fs < wide
                 and not a.no_sib):
-            log(f"cell is {BANDWIDTH_MHZ[rep.mib.n_rb]} MHz wide - recapturing @ 20 Msps")
+            log(f"cell is {BANDWIDTH_MHZ[rep.mib.n_rb]} MHz wide - recapturing @ "
+                f"{wide / 1e6:g} Msps")
             if ex:
                 ex.t0 = time.time()
-            cap = src.capture(fc, 20e6, int(a.duration * 20e6), bb_filter=20e6)
+            cap = src.capture(fc, wide, int(a.duration * wide), bb_filter=wide)
             rx2 = LteReceiver(cap.x, cap.fs, fc, cfo_max=cfo_max)
             c2 = [c for c in rx2.search() if c.n_id == cell.n_id]
             if c2:
@@ -277,8 +304,7 @@ def cmd_monitor(a):
     if live:
         fc = earfcn_to_freq(a.earfcn) if a.earfcn is not None else parse_freq(a.freq)
         src = open_source(a)
-        if hasattr(src, "vga"):
-            src.vga_max = src.vga              # the AGC never goes above the requested gain
+        src.agc_max = src.agc_gain             # the AGC never goes above the requested gain
         fs = a.rate or 15.36e6
         file_x = None
     else:
@@ -298,7 +324,7 @@ def cmd_monitor(a):
             n += 1
             if live:
                 t_cap = time.time()
-                cap = src.capture(fc, fs, int(a.burst * fs), bb_filter=min(0.8 * fs, 20e6))
+                cap = src.capture(fc, fs, int(a.burst * fs), bb_filter=0.8 * fs)
                 x = cap.x
             else:
                 m = int(a.burst * fs)
@@ -342,9 +368,11 @@ def cmd_monitor(a):
                 ex.t0, ex.tdd = t_cap, cell.tdd
             rep = rx.analyze(cell, rnti_discovery=a.rnti, on_pdu=on_pdu,
                              decode_rar=not a.no_rar, decode_paging=a.paging)
-            if live and rep.mib and not a.rate and rep.mib.n_rb * 180e3 > 0.8 * fs and fs < 20e6:
-                fs = 20e6
-                log(f"cell is {BANDWIDTH_MHZ[rep.mib.n_rb]} MHz wide - next bursts @ 20 Msps")
+            if (live and rep.mib and not a.rate and rep.mib.n_rb * 180e3 > 0.8 * fs
+                    and fs < _wide_rate(src)):
+                fs = _wide_rate(src)
+                log(f"cell is {BANDWIDTH_MHZ[rep.mib.n_rb]} MHz wide - next bursts @ "
+                    f"{fs / 1e6:g} Msps")
             tot["bursts"] += 1
             tot["pdus"] += sum(counts.values())
             for k in ("SI", "RAR", "PCH"):
@@ -402,17 +430,19 @@ def _monitor_csv_row(f, t, n, rep, counts, n_rnti, n_new, n_distinct):
 
 
 def _monitor_agc(src, x):
-    """Lower the HackRF VGA gain by 6 dB when a burst clips (clipping breaks
-    synchronisation and decoding), raise it back by 2 dB when there is
-    plenty of headroom."""
-    if not hasattr(src, "vga"):
+    """Lower the receiver gain (HackRF VGA, USRP overall gain) by 6 dB when a
+    burst clips (clipping breaks synchronisation and decoding), raise it back
+    by 2 dB when there is plenty of headroom."""
+    g = src.agc_gain
+    if g is None:
         return
     peak = float(np.max(np.abs(np.concatenate([x.real, x.imag])))) if len(x) else 0.0
-    if peak > 0.98 and src.vga > 0:
-        src.vga = max(0, src.vga - 6)
-        log(f"clipping: VGA gain lowered to {src.vga} dB")
-    elif peak < 0.25 and src.vga < getattr(src, "vga_max", src.vga):
-        src.vga = min(src.vga_max, src.vga + 2)
+    g_max = src.agc_max if src.agc_max is not None else g
+    if peak > 0.98 and g > 0:
+        src.agc_gain = max(0, g - src.agc_step)
+        log(f"clipping: {src.agc_name} gain lowered to {src.agc_gain:g} dB")
+    elif peak < 0.25 and g < g_max:
+        src.agc_gain = min(g_max, g + 2)
 
 
 def _nr_plan(a, fs):
@@ -633,14 +663,14 @@ def cmd_nrload(a):
         # reference capture: CORESET#0 (SIB1 -> carrier) or the SSB
         ref_fc = (c0.f_center + 0.5e6) if c0 else cell.f_ref + 1e6
 
-    if src is not None and hasattr(src, "vga"):
-        src.vga_max = src.vga
+    if src is not None:
+        src.agc_max = src.agc_gain
 
     def capture(fc_):
         for _ in range(3):
-            cap = src.capture(fc_, fs, int(a.burst * fs), bb_filter=min(fs, 20e6))
+            cap = src.capture(fc_, fs, int(a.burst * fs), bb_filter=fs)
             peak = float(np.max(np.abs(np.concatenate([cap.x.real, cap.x.imag]))))
-            if peak <= 0.98 or not hasattr(src, "vga") or src.vga == 0:
+            if peak <= 0.98 or not src.agc_gain:
                 break
             # clipping spreads energy over every PRB: lower the gain, again
             _monitor_agc(src, cap.x)
@@ -791,7 +821,8 @@ def cmd_synth(a):
 # ------------------------------------------------------------------ main
 def build_parser():
     p = argparse.ArgumentParser(prog="ltescan",
-                                description="LTE PHY scanner and analyzer for HackRF")
+                                description="LTE and 5G NR scanner and analyzer "
+                                            "for HackRF and USRP B210")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("bands", help="list supported bands")
@@ -801,13 +832,13 @@ def build_parser():
     s.add_argument("values", nargs="+")
     s.set_defaults(func=cmd_earfcn)
 
-    s = sub.add_parser("record", help="record IQ from the HackRF to a file")
+    s = sub.add_parser("record", help="record IQ from the receiver to a file")
     g = s.add_mutually_exclusive_group(required=True)
     g.add_argument("--freq")
     g.add_argument("--earfcn", type=int)
     s.add_argument("--rate", type=float, default=15.36e6)
     s.add_argument("--duration", type=float, default=0.1)
-    s.add_argument("--bw", type=float, help="HackRF baseband filter [Hz]")
+    s.add_argument("--bw", type=float, help="receiver baseband filter [Hz]")
     s.add_argument("--out", required=True)
     add_sdr_args(s)
     s.set_defaults(func=cmd_record)

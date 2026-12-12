@@ -1,6 +1,7 @@
-# lte-scanner — LTE and 5G NR cell scanner and analyzer for HackRF
+# lte-scanner — LTE and 5G NR cell scanner and analyzer for HackRF and USRP B210
 
-A passive **LTE and 5G NR** downlink receiver for the HackRF One, written in pure Python
+A passive **LTE and 5G NR** downlink receiver for the HackRF One and the USRP B200/B210
+(and its clones), written in pure Python
 (NumPy/SciPy). It finds cells, demodulates the physical layer and decodes the broadcast
 channels. It is not a full 3GPP stack.
 
@@ -14,7 +15,7 @@ channels. It is not a full 3GPP stack.
 - **LTE:** cell search, MIB, PDCCH blind decoding, turbo-coded PDSCH, SIB1 (PLMN, TAC,
   Cell ID), random access responses, paging, load monitoring (PDCCH and PRB use,
   active devices, CSV time series), and live export to Wireshark.
-- Built-in eNB and gNB signal generators, 103 tests, and live verification on four
+- Built-in eNB and gNB signal generators, 111 tests, and live verification on four
   Polish operators' networks.
 
 The 20 MHz HackRF is enough for NR too: an SS/PBCH block occupies 7.2 MHz even when
@@ -78,7 +79,13 @@ pip install -e .[plot,test,fast]
 `fast` installs numba, which compiles the Viterbi and turbo decoders (see
 [Performance](#performance)). Everything also works without it, just slower.
 
-### HackRF
+### Receivers
+
+`ltescan` picks the receiver by itself (`--driver auto`): an attached HackRF, otherwise
+an attached USRP B200/B210. `--driver hackrf_transfer`, `soapy` or `uhd` chooses
+explicitly.
+
+#### HackRF One
 
 `ltescan` drives the HackRF in one of two ways:
 
@@ -90,10 +97,38 @@ pip install -e .[plot,test,fast]
    directories (`C:\Program Files\PothosSDR\bin`, `%USERPROFILE%\radioconda\Library\bin`
    and other conda prefixes, `/opt/homebrew/bin`, `/usr/local/bin`). The installers do not
    always add their directory to `PATH`.
-2. **SoapySDR** (`--driver soapy`): requires the `SoapySDR` and `SoapyHackRF` Python
-   modules.
+2. **SoapySDR** (`--driver soapy`): the SoapySDR library with the SoapyHackRF module.
 
-Without a HackRF, every command works on IQ files (`--file`).
+#### USRP B200/B210 (and clones)
+
+The B210 is driven through the **SoapySDR C library** with the **SoapyUHD** module,
+loaded with `ctypes`, so no SoapySDR or UHD Python bindings are needed (PothosSDR, for
+example, ships them for Python 3.9 only). On Windows the PothosSDR installer provides
+all of it: `SoapySDR.dll`, SoapyUHD, UHD and the B200 USB driver. On Linux/macOS
+install SoapySDR, SoapyUHD and UHD from the distribution, Homebrew or conda.
+
+- **Firmware and FPGA images**: UHD loads them into the B210 on every start and cannot
+  even list the device without them. `ltescan` uses `UHD_IMAGES_DIR` if set, otherwise
+  the first of `C:\Program Files\PothosSDR\share\uhd\images`,
+  `C:\Program Files\UHD\share\uhd\images` (the Ettus UHD installer),
+  `%LOCALAPPDATA%\uhd\images`, `/usr/share/uhd/images`,
+  `~/.local/share/uhd/images` that holds `usrp_b200_fw.hex`. Get them with
+  `uhd_images_downloader -t b2xx`. Images of a newer UHD release worked with the UHD 4.0
+  library in PothosSDR (B2xx FPGA compatibility number unchanged).
+- **Options**: `--gain` is the overall RX gain, 0–76 dB (default 70 % of the range,
+  53 dB); `--antenna RX2|TX/RX` (default RX2); `--channel 0|1` selects RF A or RF B;
+  `--device-args` passes SoapySDR arguments, e.g. `driver=uhd,serial=...`. The monitors'
+  clipping AGC lowers `--gain` the way it lowers the HackRF VGA.
+- **Sample rates**: up to 20 Msps with 16-bit samples over USB 3. Above that the USB
+  link of the test unit overflowed, so `ltescan` switches to UHD's 8-bit wire format
+  (`WIRE=sc8`), which runs at 30.72 and 40 Msps. 15 and 20 MHz LTE cells are then
+  captured at the native 30.72 Msps instead of 20 Msps, `nr --rate 40e6` sees more GSCNs
+  per capture and `nrload --sweep --rate 40e6` measures a 100 MHz carrier in 4 pieces.
+- **Clock**: the B210 TCXO is far better than the HackRF crystal (the test unit was off
+  by about −0.9 ppm), so `--ppm` is rarely needed.
+- **Logging**: UHD's INFO messages are hidden; `SOAPY_SDR_LOG_LEVEL=6` shows them.
+
+Without a receiver, every command works on IQ files (`--file`).
 
 ## Quick start
 
@@ -539,7 +574,9 @@ ltescan/
   rrc.py        ASN.1 UPER: SIB1, SystemInformation
   receiver.py   receiver: MIB → PDCCH → SIB, statistics
   scanner.py    band scanner
-  sdr.py        HackRF (hackrf_transfer / SoapySDR), IQ files (.cs8/.cs16/.cf32/.npy)
+  sdr.py        receivers: HackRF (hackrf_transfer / SoapySDR), USRP B2xx (SoapyUHD);
+                IQ files (.cs8/.cs16/.cf32/.npy)
+  soapy.py      ctypes binding to the SoapySDR C API (no Python bindings needed)
   synth.py      eNB signal generator + channel model
   report.py     text/JSON reports, plots
   mac.py        MAC RAR parsing, paging parsing and identity masking
@@ -560,7 +597,8 @@ ltescan/
     load.py     downlink occupancy from energy: TDD pattern, alignment, PRB use
     synth.py    gNB generator: SSB bursts, SIB1 and SI messages (PDCCH + PDSCH)
     report.py   NR text/JSON reports
-tests/          103 tests (unit, end-to-end on synthetic signals, Wireshark dissection)
+tests/          111 tests (unit, end-to-end on synthetic signals, Wireshark dissection,
+                SDR layer with a fake SoapySDR device)
 ```
 
 Tests: `pytest -q` (1–2 min). The Wireshark tests run when `tshark` is installed.
@@ -646,6 +684,15 @@ Other limitations:
   of SIB2; FR1 only, SS/PBCH-CORESET multiplexing pattern 1, bands with a 5/10 MHz minimum channel
   bandwidth (the CORESET#0 tables of n79/n104 are not included); the built-in SIB1
   report stops after frequencyInfoDL (the rest is in the Wireshark export).
+
+**USRP B210 (a clone, USB 3)**, same location: LTE and NR decode with the defaults
+(gain 53 dB, no `--ppm`). Compared with the HackRF without a working RF amplifier, the
+n78 cell rose from about −4 to +8 dB SS-SINR and its SIB1 PDSCH from −3 to +11 dB,
+and two scans of bands 1, 3, 7, 8, 20, 28 and 38 found 18 and 19 LTE cells, five of
+them never seen with the HackRF, one in band 28 (a single scan with either receiver
+misses a few weak co-channel cells; `cell` on their EARFCN finds them). A 20 MHz LTE cell
+decodes from a native 30.72 Msps capture, an NR SSB search runs on 40 Msps captures,
+and `monitor` lowered the gain on clipping.
 
 ## Legal notes
 

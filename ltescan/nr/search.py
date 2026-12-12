@@ -87,7 +87,9 @@ class NrCell:
 
     @property
     def ppm(self) -> float:
-        return self.cfo / self.f_ref * 1e6
+        # a receiver clock that runs fast tunes too high: the cell appears below
+        # the expected frequency (negative CFO), as in the LTE receiver
+        return -self.cfo / self.f_ref * 1e6
 
     @property
     def arfcn(self) -> int:

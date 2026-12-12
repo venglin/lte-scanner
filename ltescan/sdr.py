@@ -1,4 +1,4 @@
-"""IQ sources: HackRF (via hackrf_transfer or SoapySDR) and IQ files."""
+"""IQ sources: HackRF (hackrf_transfer or SoapySDR), USRP B200/B210 (SoapyUHD) and IQ files."""
 from __future__ import annotations
 
 import json
@@ -77,11 +77,26 @@ class Capture:
 
 class IqSource:
     """Base class. `ppm` is the known clock error of the receiver: the
-    source tunes so that the *real* frequency/rate equal the requested."""
+    source tunes so that the *real* frequency/rate equal the requested.
+
+    `agc_gain` is the gain stage the monitors' clipping AGC may lower (and
+    raise again up to `agc_max`), `agc_name` its name in log messages, and
+    `agc_step` the step it is lowered by; None when the source has none."""
     ppm: float = 0.0
+    agc_name = "RX"
+    agc_step = 6
+    agc_max: float | None = None
+    max_rate = 20e6
+
+    @property
+    def agc_gain(self):
+        return None
 
     def capture(self, fc: float, fs: float, n: int, bb_filter: float | None = None) -> Capture:
         raise NotImplementedError
+
+    def describe(self) -> str:
+        return type(self).__name__
 
     def _corr(self, v: float) -> float:
         return v / (1 + self.ppm * 1e-6)
@@ -106,6 +121,20 @@ class HackRfTransfer(IqSource):
         self.serial = serial
         self.ppm = ppm
         self.settle_ms = settle_ms
+
+    agc_name = "VGA"
+
+    @property
+    def agc_gain(self):
+        return self.vga
+
+    @agc_gain.setter
+    def agc_gain(self, v):
+        self.vga = int(v) // 2 * 2
+
+    def describe(self):
+        return f"HackRF (hackrf_transfer), LNA {self.lna} dB, VGA {self.vga} dB" + \
+            (", amp on" if self.amp else "")
 
     def capture(self, fc, fs, n, bb_filter=None) -> Capture:
         skip = int(self.settle_ms * 1e-3 * fs)
@@ -135,49 +164,177 @@ class HackRfTransfer(IqSource):
 
 
 class SoapySource(IqSource):
-    """HackRF via SoapySDR Python bindings (SoapySDR + SoapyHackRF)."""
+    """Any SoapySDR device through the SoapySDR C library (ctypes, so no
+    Python bindings are needed): a HackRF (SoapyHackRF, LNA/VGA/AMP gains),
+    a USRP B200/B210 (SoapyUHD) or anything else with one overall gain."""
 
-    def __init__(self, lna: int = 32, vga: int = 30, amp: bool = False, serial: str | None = None,
-                 ppm: float = 0.0, args: str = "driver=hackrf"):
-        import SoapySDR  # noqa: F401  (optional dependency)
-        from SoapySDR import SOAPY_SDR_CF32, SOAPY_SDR_RX
-        self.SoapySDR = SoapySDR
-        self.RX, self.CF32 = SOAPY_SDR_RX, SOAPY_SDR_CF32
+    def __init__(self, args: str = "driver=hackrf", lna: int = 32, vga: int = 30,
+                 amp: bool = False, gain: float | None = None, antenna: str | None = None,
+                 channel: int = 0, serial: str | None = None, ppm: float = 0.0,
+                 settle_ms: float = 20.0):
+        from . import soapy
         if serial:
             args += f",serial={serial}"
-        self.dev = SoapySDR.Device(args)
-        self.dev.setGain(self.RX, 0, "LNA", int(lna) // 8 * 8)
-        self.dev.setGain(self.RX, 0, "VGA", int(vga) // 2 * 2)
-        self.dev.setGain(self.RX, 0, "AMP", 14 if amp else 0)
+        self.args = args
+        self.dev = soapy.Device(args, channel)
         self.ppm = ppm
+        self.settle_ms = settle_ms
+        self._last = {}
+        self.hackrf = self.dev.driver.lower() == "hackrf"
+        if self.hackrf:
+            self.lna, self.vga, self.amp = int(lna) // 8 * 8, int(vga) // 2 * 2, amp
+            self.dev.set_gain(self.lna, "LNA")
+            self.dev.set_gain(self.vga, "VGA")
+            self.dev.set_gain(14 if amp else 0, "AMP")
+            self.agc_name, self.agc_step = "VGA", 6
+        else:
+            lo, hi = self.dev.gain_range()
+            self.gain_lo, self.gain_hi = lo, hi
+            self._gain = float(np.clip(gain if gain is not None else lo + 0.7 * (hi - lo), lo, hi))
+            self.dev.set_gain(self._gain)
+            self.agc_name, self.agc_step = "RX", 6
+        self.uhd = self.dev.driver.lower() in ("b200", "uhd")
+        if self.uhd:
+            # 16-bit samples over USB reach ~20 Msps, 8-bit (WIRE=sc8) 40 Msps
+            self.max_rate = self.SC8_ABOVE * 2
+        if antenna:
+            self.dev.set_antenna(antenna)
+
+    @property
+    def agc_gain(self):
+        return self.vga if self.hackrf else self._gain
+
+    @agc_gain.setter
+    def agc_gain(self, v):
+        if self.hackrf:
+            self.vga = int(v) // 2 * 2
+            self.dev.set_gain(self.vga, "VGA")
+        else:
+            self._gain = float(np.clip(v, self.gain_lo, self.gain_hi))
+            self.dev.set_gain(self._gain)
+
+    @property
+    def gain(self):
+        return None if self.hackrf else self._gain
+
+    def describe(self):
+        d = self.dev
+        name = d.hardware or d.driver
+        if self.hackrf:
+            return f"{name} (SoapySDR), LNA {self.lna} dB, VGA {self.vga} dB"
+        return f"{name} (SoapySDR {d.driver}), gain {self._gain:.0f} dB " \
+               f"(range {self.gain_lo:.0f}-{self.gain_hi:.0f}), up to {self.max_rate / 1e6:g} Msps"
+
+    def _set(self, key, value, fn):
+        if self._last.get(key) != value:      # retuning a USRP's clock is slow
+            fn(value)
+            self._last[key] = value
+
+    SC8_ABOVE = 20e6          # USRP B2xx: 8-bit wire format above this rate
 
     def capture(self, fc, fs, n, bb_filter=None) -> Capture:
         d = self.dev
-        d.setSampleRate(self.RX, 0, self._corr(fs))
-        d.setFrequency(self.RX, 0, self._corr(fc))
+        if self.uhd:
+            d.set_stream_args({"WIRE": "sc8"} if fs > self.SC8_ABOVE + 1 else {})
+        self._set("rate", self._corr(fs), d.set_rate)
         if bb_filter:
-            d.setBandwidth(self.RX, 0, pick_bb_filter(bb_filter))
-        st = d.setupStream(self.RX, self.CF32)
-        d.activateStream(st)
-        skip = int(0.02 * fs)
-        buf = np.empty(n + skip, dtype=np.complex64)
-        got = 0
-        chunk = np.empty(65536, dtype=np.complex64)
-        try:
-            while got < n + skip:
-                r = d.readStream(st, [chunk], len(chunk), timeoutUs=1_000_000)
-                if r.ret <= 0:
-                    raise RuntimeError(f"SoapySDR readStream error {r.ret}")
-                m = min(r.ret, n + skip - got)
-                buf[got:got + m] = chunk[:m]
-                got += m
-        finally:
-            d.deactivateStream(st)
-            d.closeStream(st)
-        return Capture(buf[skip:], fs, fc)
+            bw = pick_bb_filter(bb_filter) if self.hackrf else min(max(bb_filter, 1.5e6), 56e6)
+            self._set("bw", bw, d.set_bandwidth)
+        self._set("freq", self._corr(fc), d.set_freq)
+        skip = int(self.settle_ms * 1e-3 * fs)
+        err = None
+        for _ in range(4):
+            x, err = d.read(n + skip)
+            if err is None:
+                return Capture(x[skip:], fs, fc)
+        raise RuntimeError(f"{self.describe()}: stream error {err} in 4 attempts "
+                           f"({fs / 1e6:.2f} Msps; an overflow means the USB link or the host "
+                           f"is too slow for this rate)")
+
+    def close(self):
+        self.dev.close()
 
 
-def open_sdr(driver: str = "auto", exe: str | None = None, **kw) -> IqSource:
+def uhd_images_dir() -> str | None:
+    """$UHD_IMAGES_DIR, or the first usual location that holds B2xx images
+    (so the user does not have to set the variable)."""
+    if os.environ.get("UHD_IMAGES_DIR"):
+        return os.environ["UHD_IMAGES_DIR"]
+    return next((str(c) for c in _uhd_image_dirs() if (c / "usrp_b200_fw.hex").is_file()), None)
+
+
+def _uhd_image_dirs() -> list[Path]:
+    """Where UHD installers and image downloads usually put the images."""
+    cands = []
+    if os.name == "nt":
+        env = os.environ
+        for pf in {env.get("ProgramFiles"), env.get("ProgramW6432"), r"C:\Program Files"}:
+            if pf:
+                cands += [Path(pf) / "PothosSDR" / "share" / "uhd" / "images",
+                          Path(pf) / "UHD" / "share" / "uhd" / "images"]
+        if env.get("LOCALAPPDATA"):
+            cands.append(Path(env["LOCALAPPDATA"]) / "uhd" / "images")
+    else:
+        cands += [Path("/usr/share/uhd/images"), Path("/usr/local/share/uhd/images"),
+                  Path("/opt/homebrew/share/uhd/images")]
+    cands.append(Path.home() / ".local" / "share" / "uhd" / "images")
+    return cands
+
+
+UHD_IMAGES_MISSING = (
+    "the USRP B200/B210 needs the UHD firmware and FPGA images (usrp_b200_fw.hex, "
+    "usrp_b210_fpga.bin) and none were found. Download them with "
+    "'uhd_images_downloader -t b2xx' (or from files.ettus.com, matching your UHD version) "
+    "and either put them in {where} or set UHD_IMAGES_DIR.")
+
+
+def open_uhd(gain=None, antenna=None, channel=0, serial=None, ppm=0.0, args=None, **_):
+    """A USRP B200/B210 (or a clone) through SoapySDR's UHD module."""
+    images = uhd_images_dir()
+    if images:
+        os.environ["UHD_IMAGES_DIR"] = images
+    else:
+        where = (r"%LOCALAPPDATA%\uhd\images" if os.name == "nt"
+                 else "~/.local/share/uhd/images")
+        raise RuntimeError(UHD_IMAGES_MISSING.format(where=where))
+    os.environ.setdefault("UHD_LOG_CONSOLE_LEVEL", "warning")
+    return SoapySource(args or "driver=uhd,type=b200", gain=gain,
+                       antenna=antenna or "RX2", channel=channel, serial=serial, ppm=ppm)
+
+
+def detect_devices() -> list[str]:
+    """Kinds of receivers attached ('hackrf', 'uhd'), found with SoapySDR's
+    enumeration; empty when SoapySDR is not installed."""
+    try:
+        from . import soapy
+        found = []
+        if soapy.enumerate_devices("driver=hackrf"):
+            found.append("hackrf")
+        os.environ.setdefault("UHD_LOG_CONSOLE_LEVEL", "error")
+        images = uhd_images_dir()                 # UHD cannot even list a B2xx without them
+        if images:
+            os.environ["UHD_IMAGES_DIR"] = images
+        if soapy.enumerate_devices("driver=uhd,type=b200"):
+            found.append("uhd")
+        return found
+    except (RuntimeError, OSError):
+        return []
+
+
+def open_sdr(driver: str = "auto", exe: str | None = None, gain=None, antenna=None,
+             channel=0, device_args=None, **kw) -> IqSource:
+    """driver: auto (an attached HackRF, else an attached USRP B2xx),
+    hackrf_transfer, soapy (HackRF through SoapySDR, or any --device-args),
+    uhd (USRP B200/B210)."""
+    if driver == "auto" and not exe:
+        if device_args:
+            driver = "soapy"
+        else:
+            found = detect_devices()
+            if "uhd" in found and "hackrf" not in found:
+                driver = "uhd"
+    if driver == "uhd":
+        return open_uhd(gain=gain, antenna=antenna, channel=channel, args=device_args, **kw)
     if driver in ("auto", "hackrf_transfer"):
         try:
             return HackRfTransfer(exe=exe, **kw)
@@ -188,11 +345,10 @@ def open_sdr(driver: str = "auto", exe: str | None = None, **kw) -> IqSource:
     else:
         why = ""
     try:
-        return SoapySource(**kw)
-    except ImportError as e:
-        raise RuntimeError((why + "\n" if why else "") + "SoapySDR Python bindings are not "
-                           "available either (alternative to hackrf_transfer: SoapySDR with "
-                           "the SoapyHackRF module).") from e
+        return SoapySource(device_args or "driver=hackrf", gain=gain, antenna=antenna,
+                           channel=channel, **kw)
+    except (RuntimeError, OSError) as e:
+        raise RuntimeError((why + "\n" if why else "") + f"SoapySDR: {e}") from e
 
 
 # ------------------------------------------------------------------ files
