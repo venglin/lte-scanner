@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -81,8 +82,13 @@ class IqSource:
 
     `agc_gain` is the gain stage the monitors' clipping AGC may lower (and
     raise again up to `agc_max`), `agc_name` its name in log messages, and
-    `agc_step` the step it is lowered by; None when the source has none."""
+    `agc_step` the step it is lowered by; None when the source has none.
+
+    `pps` is a PpsClock when the clock error comes from a PPS input
+    (start_pps), and `log` a function for messages about it."""
     ppm: float = 0.0
+    pps = None
+    log = None
     agc_name = "RX"
     agc_step = 6
     agc_max: float | None = None
@@ -97,6 +103,10 @@ class IqSource:
 
     def describe(self) -> str:
         return type(self).__name__
+
+    def start_pps(self, seconds: float = 10.0):
+        raise RuntimeError("this receiver has no PPS (external time) input; "
+                           "PPS clock correction needs a USRP")
 
     def _corr(self, v: float) -> float:
         return v / (1 + self.ppm * 1e-6)
@@ -163,6 +173,89 @@ class HackRfTransfer(IqSource):
         return Capture(x, fs, fc)
 
 
+class PpsClock:
+    """Receiver clock error from a 1PPS input (USRP time_source=external,
+    e.g. the PPS output of a GPS module that is not a GPSDO).
+
+    The device time counts master-clock ticks, and the master clock and the
+    LO share one reference oscillator, so the device time latched at the PPS
+    edges advances by (1 + ppm·1e-6) s per real second. The edges need not be
+    read every second: the whole number of seconds between two readings
+    follows by rounding, so the stream can run in between. The estimate is a
+    straight-line fit over the edges of the last `window` seconds.
+
+    `read()` returns the device time of the last PPS edge in ns. A change of
+    the master clock (sample rate) makes the device time jump and leaves a
+    stale latched value: call reset() after one."""
+
+    MAX_PPM = 100.0               # an interval further from whole seconds: a jump
+
+    def __init__(self, read, window: float = 60.0, clock=None, sleep=None):
+        self.read, self.window = read, window
+        self.clock, self.sleep = clock or time.monotonic, sleep or time.sleep
+        self.last_edge = None     # host time when a new edge was last seen
+        self.reset()
+
+    def reset(self):
+        self.stale = self.read()
+        self.edges = []           # (whole seconds since the first edge, device ns)
+
+    def poll(self) -> bool:
+        """Read the latched time; True when a new edge was seen."""
+        p = self.read()
+        if p == self.stale or (self.edges and p == self.edges[-1][1]):
+            return False
+        self.stale = None
+        self.last_edge = self.clock()
+        if self.edges:
+            k0, p0 = self.edges[-1]
+            d = p - p0
+            k = round(d / 1e9)
+            if k < 1 or abs(d - k * 1e9) > k * 1e3 * self.MAX_PPM:
+                self.edges = []   # device time jumped (or a glitch): start again
+            else:
+                self.edges.append((k0 + k, p))
+                while len(self.edges) > 2 and self.edges[-1][0] - self.edges[1][0] >= self.window:
+                    self.edges.pop(0)
+                return True
+        self.edges.append((0, p))
+        return True
+
+    def span(self) -> int:
+        """Seconds covered by the edges in hand."""
+        return self.edges[-1][0] - self.edges[0][0] if self.edges else 0
+
+    def estimate(self, min_span: float = 10.0) -> float | None:
+        """Clock error in ppm, or None with fewer than min_span seconds."""
+        if len(self.edges) < 2 or self.span() < min_span:
+            return None
+        k = np.array([e[0] for e in self.edges], float)
+        p = np.array([e[1] - self.edges[0][1] for e in self.edges], float)
+        slope = np.polyfit(k, p, 1)[0]                   # ns per second
+        return (slope - 1e9) / 1e3
+
+    def lost(self, after: float = 3.0) -> bool:
+        return self.last_edge is not None and self.clock() - self.last_edge > after
+
+    def measure(self, seconds: float = 10.0, timeout: float = 3.0) -> float:
+        """Block until `seconds` of edges give an estimate."""
+        self.reset()
+        t0 = self.clock()
+        while True:
+            self.poll()
+            est = self.estimate(seconds)
+            if est is not None:
+                return est
+            waited = self.clock() - t0
+            if self.last_edge is None and waited > timeout:
+                raise RuntimeError(f"no PPS edges in {timeout:g} s on the external time input "
+                                   "(is the GPS receiving? its PPS output usually starts "
+                                   "only with a position fix)")
+            if waited > seconds + 3 * timeout:
+                raise RuntimeError("PPS edges are not one second apart: not a PPS signal?")
+            self.sleep(0.05)
+
+
 class SoapySource(IqSource):
     """Any SoapySDR device through the SoapySDR C library (ctypes, so no
     Python bindings are needed): a HackRF (SoapyHackRF, LNA/VGA/AMP gains),
@@ -225,6 +318,41 @@ class SoapySource(IqSource):
         return f"{name} (SoapySDR {d.driver}), gain {self._gain:.0f} dB " \
                f"(range {self.gain_lo:.0f}-{self.gain_hi:.0f}), up to {self.max_rate / 1e6:g} Msps"
 
+    def start_pps(self, seconds: float = 10.0):
+        """Measure the clock error from the 1PPS input (time_source=external)
+        for `seconds`, then keep it up to date between captures."""
+        d = self.dev
+        if "external" not in d.time_sources():
+            raise RuntimeError(f"{d.hardware or d.driver} has no external time (PPS) input")
+        d.set_time_source("external")
+        self.pps = PpsClock(lambda: d.hardware_time("PPS"))
+        self.ppm = self.pps.measure(seconds)
+        self.pps_seconds = seconds
+        self._pps_lost = False
+        if self.log:
+            self.log(f"PPS: clock error {self.ppm:+.3f} ppm ({seconds:g} s of edges)")
+        return self.ppm
+
+    PPS_UPDATE = 0.01         # ppm: smaller changes are not worth a retune
+
+    def _track_pps(self):
+        p = self.pps
+        p.poll()
+        if p.lost():
+            if not self._pps_lost and self.log:
+                self.log(f"PPS: no edges for {p.clock() - p.last_edge:.0f} s, "
+                         f"keeping {self.ppm:+.3f} ppm")
+            self._pps_lost = True
+            return
+        if self._pps_lost and self.log:
+            self.log("PPS: edges again")
+        self._pps_lost = False
+        est = p.estimate(self.pps_seconds)
+        if est is not None and abs(est - self.ppm) >= self.PPS_UPDATE:
+            if self.log and abs(est - self.ppm) >= 0.05:
+                self.log(f"PPS: clock error {self.ppm:+.3f} -> {est:+.3f} ppm")
+            self.ppm = est
+
     def _set(self, key, value, fn):
         if self._last.get(key) != value:      # retuning a USRP's clock is slow
             fn(value)
@@ -236,7 +364,14 @@ class SoapySource(IqSource):
         d = self.dev
         if self.uhd:
             d.set_stream_args({"WIRE": "sc8"} if fs > self.SC8_ABOVE + 1 else {})
-        self._set("rate", self._corr(fs), d.set_rate)
+        if self.pps:
+            self._track_pps()
+        rate = self._corr(fs)
+        if self._last.get("rate") != rate:
+            self._set("rate", rate, d.set_rate)
+            if self.pps:
+                # a new master clock rate: the device time jumps
+                self.pps.reset()
         if bb_filter:
             bw = pick_bb_filter(bb_filter) if self.hackrf else min(max(bb_filter, 1.5e6), 56e6)
             self._set("bw", bw, d.set_bandwidth)

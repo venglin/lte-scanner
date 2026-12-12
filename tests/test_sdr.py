@@ -170,3 +170,133 @@ def test_monitor_agc_generic_gain():
         cli._monitor_agc(s, quiet)
     assert s.agc_gain == 50                              # never above the requested gain
     cli._monitor_agc(sdr.IqSource(), loud)               # no adjustable gain: no-op
+
+
+# ------------------------------------------------------------------ PPS
+class FakeTime:
+    def __init__(self):
+        self.t = 100.0
+
+    def monotonic(self):
+        return self.t
+
+    def sleep(self, dt):
+        self.t += dt
+
+
+class PpsModel:
+    """Device time of a receiver whose clock is off by `ppm`: PPS edges at
+    every whole host second + 0.3, latched with 62.5 ns ticks. A rate change
+    makes the device time jump, and the latched value stays stale until the
+    next edge."""
+
+    def __init__(self, ft, ppm=-0.9):
+        self.ft, self.ppm, self.base, self.on = ft, ppm, 1.7, True
+        self.latched = (None, 123456789)
+
+    def edge_time(self, n):
+        dev = self.base + (n + 0.3) * (1 + self.ppm * 1e-6)
+        return int(round(dev * 16e6)) * 62.5
+
+    def read(self):
+        n = int(np.floor(self.ft.t - 0.3))
+        if self.on and n != self.latched[0]:
+            self.latched = (n, int(self.edge_time(n)))
+        return self.latched[1]
+
+    def jump(self):
+        self.base += 7.25
+
+    def drift(self, ppm):
+        """New frequency from now on, device time continuous."""
+        self.base += (self.ft.t + 0.3) * (self.ppm - ppm) * 1e-6
+        self.ppm = ppm
+
+
+def test_pps_clock_estimate_jump_and_window():
+    ft = FakeTime()
+    m = PpsModel(ft, ppm=-0.9)
+    clk = sdr.PpsClock(m.read, window=20, clock=ft.monotonic, sleep=ft.sleep)
+    assert clk.measure(10) == pytest.approx(-0.9, abs=0.01)
+    assert clk.span() >= 10
+    for _ in range(60):                                   # read every 2.5 s: whole seconds
+        ft.t += 2.5                                       # follow by rounding
+        clk.poll()
+    assert clk.span() <= 20 + 3                          # only the last window is fitted
+    assert clk.estimate() == pytest.approx(-0.9, abs=0.01)
+    m.jump()                                             # device time jumps unnoticed:
+    ft.t += 1.0
+    clk.poll()                                           # restart from the new edge
+    assert clk.span() == 0 and clk.estimate() is None
+    m.jump()
+    clk.reset()                                          # after a rate change: the stale
+    assert not clk.poll()                                # latched value is ignored
+    ft.t += 1.0
+    assert clk.poll() and len(clk.edges) == 1
+
+
+def test_pps_clock_without_edges():
+    ft = FakeTime()
+    m = PpsModel(ft)
+    m.on = False
+    clk = sdr.PpsClock(m.read, clock=ft.monotonic, sleep=ft.sleep)
+    with pytest.raises(RuntimeError, match="no PPS edges"):
+        clk.measure(10)
+
+
+def test_soapy_source_pps_tracking(fake, monkeypatch):
+    ft = FakeTime()
+    monkeypatch.setattr(sdr.time, "monotonic", ft.monotonic)
+    monkeypatch.setattr(sdr.time, "sleep", ft.sleep)
+    m = PpsModel(ft, ppm=-0.9)
+    made = fake("b200")
+    s = sdr.SoapySource("driver=uhd", settle_ms=0)
+    d = made[0]
+    d.time_sources = lambda: ["none", "internal", "external", "gpsdo"]
+    d.set_time_source = lambda name: d.calls.append(("time_source", name))
+    d.hardware_time = lambda what="": m.read() if what == "PPS" else 0
+    orig_rate = d.set_rate
+    d.set_rate = lambda fs: (orig_rate(fs), m.jump())     # the master clock follows the rate
+    logs = []
+    s.log = logs.append
+    assert s.start_pps(5) == pytest.approx(-0.9, abs=0.02)
+    assert ("time_source", "external") in d.calls
+    s.capture(1e9, 10e6, 10)
+    assert d.calls[-2] == ("rate", pytest.approx(10e6 / (1 - 0.9e-6), rel=1e-8))
+    n_rate = sum(c[0] == "rate" for c in d.calls)
+    for _ in range(12):                                   # same clock: no retune
+        ft.t += 1.0
+        s.capture(1e9, 10e6, 10)
+    assert sum(c[0] == "rate" for c in d.calls) == n_rate
+    m.drift(-1.3)                                         # the oscillator drifts
+    for _ in range(12):
+        ft.t += 1.0
+        s.capture(1e9, 10e6, 10)
+    assert s.ppm == pytest.approx(-1.3, abs=0.02)
+    assert ("freq", pytest.approx(1e9 / (1 + s.ppm * 1e-6))) in d.calls
+    last = [x for x in logs if "->" in x][-1]               # converged and said so
+    assert float(last.split("->")[1].split()[0]) == pytest.approx(-1.3, abs=0.02)
+    m.on = False                                          # GPS lost: keep the last value
+    ft.t += 5.0
+    s.capture(1e9, 10e6, 10)
+    assert any("no edges" in x for x in logs) and s.ppm == pytest.approx(-1.3, abs=0.02)
+
+
+def test_pps_needs_external_time_input(fake):
+    fake("hackrf")
+    s = sdr.SoapySource("driver=hackrf")
+    s.dev.time_sources = lambda: []
+    with pytest.raises(RuntimeError, match="no external time"):
+        s.start_pps()
+    with pytest.raises(RuntimeError, match="needs a USRP"):
+        sdr.IqSource().start_pps()
+
+
+def test_parse_ppm():
+    assert cli.parse_ppm("pps") == "pps" and cli.parse_ppm("PPS") == "pps"
+    assert cli.parse_ppm("-0.9") == -0.9
+    import argparse
+    with pytest.raises(argparse.ArgumentTypeError):
+        cli.parse_ppm("gps")
+    a = cli.build_parser().parse_args(["scan", "--band", "20", "--ppm", "pps"])
+    assert a.ppm == "pps" and a.pps_time == 10.0

@@ -3,7 +3,7 @@
 The SoapySDR Python module is built for one Python version (PothosSDR on
 Windows ships it for Python 3.9), but the C library works with any. Only the
 receive calls ltescan needs are bound: enumerate, open, rate, frequency,
-gain, bandwidth, antenna and one RX stream.
+gain, bandwidth, antenna, time source / hardware time (PPS) and one RX stream.
 """
 from __future__ import annotations
 
@@ -115,6 +115,11 @@ def library():
     proto("SoapySDRDevice_setBandwidth", I, D, I, Z, F)
     proto("SoapySDRDevice_setAntenna", I, D, I, Z, S)
     proto("SoapySDRDevice_setDCOffsetMode", I, D, I, Z, C.c_bool)
+    proto("SoapySDRDevice_listTimeSources", C.POINTER(S), D, C.POINTER(Z))
+    proto("SoapySDRDevice_setTimeSource", I, D, S)
+    proto("SoapySDRDevice_getTimeSource", C.c_void_p, D)
+    proto("SoapySDRDevice_getHardwareTime", C.c_longlong, D, S)
+    proto("SoapySDRStrings_clear", None, C.POINTER(C.POINTER(S)), Z)
     proto("SoapySDRDevice_getStreamMTU", Z, D, D)
     proto("SoapySDRDevice_activateStream", I, D, D, I, C.c_longlong, Z)
     proto("SoapySDRDevice_deactivateStream", I, D, D, I, C.c_longlong)
@@ -222,6 +227,28 @@ class Device:
 
     def set_dc_offset_mode(self, auto: bool):
         self.lib.SoapySDRDevice_setDCOffsetMode(self.dev, SOAPY_SDR_RX, self.ch, auto)
+
+    # -- time
+    def time_sources(self) -> list[str]:
+        lib = self.lib
+        n = C.c_size_t()
+        res = lib.SoapySDRDevice_listTimeSources(self.dev, C.byref(n))
+        out = [res[i].decode(errors="replace") for i in range(n.value)]
+        if res:
+            lib.SoapySDRStrings_clear(C.byref(res), n)
+        return out
+
+    def set_time_source(self, name: str):
+        self._check(self.lib.SoapySDRDevice_setTimeSource(self.dev, name.encode()),
+                    "setTimeSource")
+
+    def time_source(self) -> str:
+        return _str(self.lib, self.lib.SoapySDRDevice_getTimeSource(self.dev))
+
+    def hardware_time(self, what: str = "") -> int:
+        """Device time in ns; what="PPS": the time latched at the last PPS
+        edge (SoapyUHD: get_time_last_pps)."""
+        return self.lib.SoapySDRDevice_getHardwareTime(self.dev, what.encode())
 
     # -- streaming
     def set_stream_args(self, args: dict):

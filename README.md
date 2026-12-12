@@ -15,7 +15,7 @@ channels. It is not a full 3GPP stack.
 - **LTE:** cell search, MIB, PDCCH blind decoding, turbo-coded PDSCH, SIB1 (PLMN, TAC,
   Cell ID), random access responses, paging, load monitoring (PDCCH and PRB use,
   active devices, CSV time series), and live export to Wireshark.
-- Built-in eNB and gNB signal generators, 111 tests, and live verification on four
+- Built-in eNB and gNB signal generators, 116 tests, and live verification on four
   Polish operators' networks.
 
 The 20 MHz HackRF is enough for NR too: an SS/PBCH block occupies 7.2 MHz even when
@@ -126,6 +126,17 @@ install SoapySDR, SoapyUHD and UHD from the distribution, Homebrew or conda.
   per capture and `nrload --sweep --rate 40e6` measures a 100 MHz carrier in 4 pieces.
 - **Clock**: the B210 TCXO is far better than the HackRF crystal (the test unit was off
   by about −0.9 ppm), so `--ppm` is rarely needed.
+- **PPS clock correction** (`--ppm pps`): with a 1PPS signal on the external time input
+  (`time_source=external`), for example from a GPS module that is not a GPSDO, `ltescan`
+  measures the clock error instead of guessing it. The device time counts ticks of the
+  master clock, which comes from the same TCXO as the LO, so the time latched at each PPS
+  edge advances by (1 + ppm·10⁻⁶) s per second. A fit over `--pps-time` seconds (default
+  10) gives the error before the first capture. Between captures the latched time is
+  read again, the fit is updated over the last 60 s, and a change of 0.01 ppm or more
+  retunes. A sample-rate change resets the device time (UHD changes the master clock),
+  so the fit then starts over; without new edges (GPS lost) the last value is kept.
+  `ltescan pps --duration 60` prints every edge interval and the fitted error, to check
+  the PPS signal and the oscillator.
 - **Logging**: UHD's INFO messages are hidden; `SOAPY_SDR_LOG_LEVEL=6` shows them.
 
 Without a receiver, every command works on IQ files (`--file`).
@@ -136,6 +147,8 @@ Without a receiver, every command works on IQ files (`--file`).
 
 ```bash
 ltescan nr --band n78 --ppm 13 --lna 40 --vga 40     # scan a whole band
+ltescan pps --driver uhd --duration 30               # USRP: clock error from the PPS input
+ltescan scan --band 3 --driver uhd --ppm pps         # ... and corrected while scanning
 ltescan nr --gscn 7880 --duration 0.3                # one raster entry, weak cell
 ltescan nr --gscn 1902 --sib1 --pcap sib1.pcap       # + SIB1, also for Wireshark
 ltescan nr --gscn 1902 --si                          # + SIB1 and the SI messages
@@ -597,7 +610,7 @@ ltescan/
     load.py     downlink occupancy from energy: TDD pattern, alignment, PRB use
     synth.py    gNB generator: SSB bursts, SIB1 and SI messages (PDCCH + PDSCH)
     report.py   NR text/JSON reports
-tests/          111 tests (unit, end-to-end on synthetic signals, Wireshark dissection,
+tests/          116 tests (unit, end-to-end on synthetic signals, Wireshark dissection,
                 SDR layer with a fake SoapySDR device)
 ```
 
@@ -693,6 +706,13 @@ them never seen with the HackRF, one in band 28 (a single scan with either recei
 misses a few weak co-channel cells; `cell` on their EARFCN finds them). A 20 MHz LTE cell
 decodes from a native 30.72 Msps capture, an NR SSB search runs on 40 Msps captures,
 and `monitor` lowered the gain on clipping.
+
+With the PPS output of the clone's GPS module on the time input, `ltescan pps` measured
+−0.896 ppm (1-s intervals quantized to one 62.5 ns tick at a 16 MHz master clock, s.d.
+0.01–0.03 ppm) and gave the same value within 0.001 ppm at master clocks of 15.36, 30.72
+and 40 MHz; the LTE cells had suggested −0.9 ppm. With `--ppm pps` a scan of bands 20
+and 3 found a residual error of −0.03 ppm and band 3 cells within ±15 Hz CFO instead of
+about −1.65 kHz, and a 60-burst `monitor` kept tracking across its switch to 30.72 Msps.
 
 ## Legal notes
 

@@ -49,8 +49,21 @@ def add_sdr_args(p):
     g.add_argument("--hackrf-transfer", metavar="PATH",
                    help="path to hackrf_transfer (default: $HACKRF_TRANSFER, PATH, then the usual "
                         "install locations such as PothosSDR or radioconda)")
-    g.add_argument("--ppm", type=float, default=0.0,
-                   help="known receiver clock error in ppm (tuning correction)")
+    g.add_argument("--ppm", type=parse_ppm, default=0.0, metavar="PPM|pps",
+                   help="receiver clock error in ppm (tuning correction), or 'pps': measure "
+                        "it from the USRP's PPS input (time_source=external, e.g. a GPS "
+                        "module's PPS) and keep it up to date")
+    g.add_argument("--pps-time", type=float, default=10.0, metavar="S",
+                   help="with --ppm pps: seconds of PPS edges per estimate (default 10)")
+
+
+def parse_ppm(v: str):
+    if v.strip().lower() == "pps":
+        return "pps"
+    try:
+        return float(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{v}' is neither a number nor 'pps'")
 
 
 def add_file_args(p):
@@ -85,13 +98,21 @@ def make_exporter(a):
 
 def open_source(a):
     from .sdr import open_sdr
+    pps = a.ppm == "pps"
     try:
         src = open_sdr(a.driver, exe=a.hackrf_transfer, lna=a.lna, vga=a.vga, amp=a.amp,
-                       serial=a.serial, ppm=a.ppm, gain=a.gain, antenna=a.antenna,
-                       channel=a.channel, device_args=a.device_args)
+                       serial=a.serial, ppm=0.0 if pps else a.ppm, gain=a.gain,
+                       antenna=a.antenna, channel=a.channel, device_args=a.device_args)
     except RuntimeError as e:
         raise SystemExit(f"error: {e}")
     log(f"receiver: {src.describe()}")
+    src.log = log
+    if pps:
+        log(f"PPS: measuring the clock error ({a.pps_time:g} s) ...")
+        try:
+            src.start_pps(a.pps_time)
+        except RuntimeError as e:
+            raise SystemExit(f"error: {e}")
     rate = getattr(a, "rate", None)
     if rate and rate > src.max_rate:
         raise SystemExit(f"error: {rate / 1e6:g} Msps is above this receiver's maximum "
@@ -156,12 +177,64 @@ def cmd_record(a):
     t_start = time.time()
     cap = src.capture(fc, a.rate, n, bb_filter=a.bw or 0.75 * a.rate)
     write_iq(a.out, cap.x, cap.fs, cap.fc,
-             extra={"ppm_correction": a.ppm, "start_time": t_start,
+             extra={"ppm_correction": src.ppm, "ppm_source": "pps" if src.pps else "given",
+                    "start_time": t_start,
                     "receiver": src.describe()})
     p = 10 * np.log10(np.mean(np.abs(cap.x) ** 2) + 1e-20)
     peak = np.max(np.abs(np.concatenate([cap.x.real, cap.x.imag])))
     log(f"saved {a.out} ({len(cap.x)} samples), power {p:.1f} dBFS, peak {peak:.2f}"
         + ("  <-- CLIPPING, reduce the gain" if peak > 0.98 else ""))
+
+
+def cmd_pps(a):
+    """The receiver's clock error from its PPS input, edge by edge."""
+    from .sdr import PpsClock
+    a.ppm = 0.0
+    src = open_source(a)
+    d = getattr(src, "dev", None)
+    if d is None or not hasattr(d, "time_sources"):
+        raise SystemExit("error: this receiver has no PPS input (needs a USRP: --driver uhd)")
+    if "external" not in d.time_sources():
+        raise SystemExit(f"error: {d.hardware or d.driver} has no external time (PPS) input")
+    d.set_time_source("external")
+    if a.rate:
+        d.set_rate(a.rate)
+    clk = PpsClock(lambda: d.hardware_time("PPS"), window=a.window)
+    log(f"reading PPS edges for {a.duration:g} s (estimate over the last {a.window:g} s) ...")
+    print(f"{'t [s]':>6} {'edge':>5} {'interval [s]':>14} {'ppm (1 s)':>10} {'ppm (fit)':>10}")
+    t0 = time.monotonic()
+    fits, singles = [], []
+    lost = False
+    while time.monotonic() - t0 < a.duration:
+        if clk.poll():
+            lost = False
+            k, p = clk.edges[-1]
+            prev = clk.edges[-2] if len(clk.edges) > 1 else None
+            iv = one = ""
+            if prev and k - prev[0] == 1:
+                iv = f"{(p - prev[1]) / 1e9:.9f}"
+                one = (p - prev[1] - 1e9) / 1e3
+                singles.append(one)
+                one = f"{one:+.3f}"
+            fit = clk.estimate(min_span=2)
+            if fit is not None:
+                fits.append(fit)
+            print(f"{time.monotonic() - t0:6.1f} {k:5d} {iv:>14} {one:>10} "
+                  f"{f'{fit:+.4f}' if fit is not None else '':>10}", flush=True)
+        elif clk.last_edge is None and time.monotonic() - t0 > 3:
+            raise SystemExit("error: no PPS edges on the external time input (is the GPS "
+                             "receiving? its PPS output usually starts only with a fix)")
+        elif clk.lost() and not lost:
+            log("no PPS edge for 3 s")
+            lost = True
+        time.sleep(0.05)
+    if not fits:
+        raise SystemExit("error: too few PPS edges for an estimate")
+    s = np.array(singles)
+    log(f"clock error {fits[-1]:+.4f} ppm over the last {clk.span()} s"
+        + (f"; 1-s intervals {s.mean():+.3f} ppm, s.d. {s.std():.3f} ppm, "
+           f"range {s.min():+.3f}..{s.max():+.3f}" if len(s) > 1 else "")
+        + f"; use --ppm {fits[-1]:+.3f}, or --ppm pps to track it")
 
 
 def cmd_scan(a):
@@ -842,6 +915,16 @@ def build_parser():
     s.add_argument("--out", required=True)
     add_sdr_args(s)
     s.set_defaults(func=cmd_record)
+
+    s = sub.add_parser("pps", help="receiver clock error from the USRP's PPS input "
+                                   "(time_source=external)")
+    s.add_argument("--duration", type=float, default=60.0, help="seconds to run (default 60)")
+    s.add_argument("--window", type=float, default=60.0,
+                   help="fit the clock error over the last WINDOW s of edges (default 60)")
+    s.add_argument("--rate", type=float, default=None,
+                   help="sample rate to set first (the master clock follows it)")
+    add_sdr_args(s)
+    s.set_defaults(func=cmd_pps)
 
     s = sub.add_parser("scan", help="scan bands / frequencies for cells")
     s.add_argument("--band", type=int, action="append", help="band number (repeatable)")
