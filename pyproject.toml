@@ -28,7 +28,7 @@ test = ["pytest>=7"]
 ltescan = "ltescan.cli:main"
 
 [tool.setuptools]
-packages = ["ltescan"]
+packages = ["ltescan", "ltescan.nr"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

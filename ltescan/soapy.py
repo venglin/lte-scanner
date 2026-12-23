@@ -1,4 +1,4 @@
-"""Minimal ctypes binding to the SoapySDR C API (libSoapySDR 0.7/0.8).
+"""Minimal ctypes binding to the SoapySDR C API (libSoapySDR 0.7-0.9).
 
 The SoapySDR Python module is built for one Python version (PothosSDR on
 Windows ships it for Python 3.9), but the C library works with any. Only the
@@ -89,7 +89,9 @@ def library():
         # dependencies (uhd.dll, boost, libusb) sit next to SoapySDR.dll
         os.add_dll_directory(str(Path(path).parent))
         os.environ["PATH"] = str(Path(path).parent) + os.pathsep + os.environ.get("PATH", "")
-    lib = C.CDLL(path)
+    # RTLD_GLOBAL: on macOS SoapySDR's modules (SoapyHackRF, SoapyUHD) look up
+    # its symbols in the flat namespace and do not load without it
+    lib = C.CDLL(path, mode=C.RTLD_GLOBAL)
     D, S, I, Z, F = C.c_void_p, C.c_char_p, C.c_int, C.c_size_t, C.c_double
 
     def proto(name, res, *args):

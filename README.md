@@ -73,7 +73,7 @@ hardware.
 ```bash
 python -m venv .venv
 .venv\Scripts\activate          # Linux/macOS: source .venv/bin/activate
-pip install -e .[plot,test,fast]
+pip install -e ".[plot,test,fast]"
 ```
 
 `fast` installs numba, which compiles the Viterbi and turbo decoders (see
@@ -105,7 +105,8 @@ The B210 is driven through the **SoapySDR C library** with the **SoapyUHD** modu
 loaded with `ctypes`, so no SoapySDR or UHD Python bindings are needed (PothosSDR, for
 example, ships them for Python 3.9 only). On Windows the PothosSDR installer provides
 all of it: `SoapySDR.dll`, SoapyUHD, UHD and the B200 USB driver. On Linux/macOS
-install SoapySDR, SoapyUHD and UHD from the distribution, Homebrew or conda.
+install SoapySDR, SoapyUHD and UHD from the distribution or conda; for Homebrew see
+[B210 on macOS](#b210-on-macos-homebrew).
 
 - **Firmware and FPGA images**: UHD loads them into the B210 on every start and cannot
   even list the device without them. `ltescan` uses `UHD_IMAGES_DIR` if set, otherwise
@@ -138,6 +139,42 @@ install SoapySDR, SoapyUHD and UHD from the distribution, Homebrew or conda.
   `ltescan pps --duration 60` prints every edge interval and the fitted error, to check
   the PPS signal and the oscillator.
 - **Logging**: UHD's INFO messages are hidden; `SOAPY_SDR_LOG_LEVEL=6` shows them.
+
+##### B210 on macOS (Homebrew)
+
+Homebrew has SoapySDR and UHD, but not SoapyUHD, so that module is built from source.
+UHD 4.11.0.0 from Homebrew also lacks one header that SoapyUHD needs
+(`uhd/utils/log_add_impl.hpp`); the `curl` line fetches it from the UHD sources of the
+same version. In an empty directory:
+
+```bash
+brew install cmake boost soapysdr uhd
+
+# SoapyUHD
+mkdir -p inc/uhd/utils
+curl -fL -o inc/uhd/utils/log_add_impl.hpp \
+  https://raw.githubusercontent.com/EttusResearch/uhd/v4.11.0.0/host/include/uhd/utils/log_add_impl.hpp
+git clone --branch soapy-uhd-0.4.2 https://github.com/pothosware/SoapyUHD
+cmake -S SoapyUHD -B build -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_FLAGS="-I$PWD/inc"
+cmake --build build --target uhdSupport
+cp build/libuhdSupport.so "$(brew --prefix)/lib/SoapySDR/modules0.9/"
+SoapySDRUtil --info                      # "Available factories" must list uhd
+
+# firmware and FPGA images; the downloader is not on PATH and needs `requests`
+python3 -m venv uhd-venv
+uhd-venv/bin/pip install requests
+uhd-venv/bin/python "$(brew --prefix uhd)/lib/uhd/utils/uhd_images_downloader.py" \
+  -t b2xx -i ~/.local/share/uhd/images
+
+ltescan cell --earfcn 1575 --driver uhd
+```
+
+`ltescan` finds the images in `~/.local/share/uhd/images` by itself; other UHD programs
+need `UHD_IMAGES_DIR` set to it. After a Homebrew upgrade of SoapySDR or UHD to a new
+version, build SoapyUHD again. The build, the module loading and the image download were
+checked on Apple silicon (SoapySDR 0.9.0, UHD 4.11.0.0); reception with a B210 on macOS
+has not been tested yet.
 
 Without a receiver, every command works on IQ files (`--file`).
 
