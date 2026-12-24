@@ -13,6 +13,9 @@ Sinks:
 - PcapSink: a .pcap file (or "-" for stdout, e.g. piped into
   `wireshark -k -i -`). Records use the "exported PDU" link type naming the
   mac-lte-framed dissector, so they decode without any Wireshark setting.
+
+GSM blocks are sent in GSMTAP framing instead (UDP port 4729, which Wireshark
+decodes by default, and the "gsmtap" dissector in pcap files).
 """
 from __future__ import annotations
 
@@ -29,6 +32,9 @@ _TAG_PAYLOAD, _TAG_RNTI, _TAG_FRAME_SUBFRAME, _TAG_CRC_STATUS = 0x01, 0x02, 0x04
 
 MAC_LTE_UDP_PORT = 5847
 MAC_LTE_SIGNATURE = b"mac-lte"
+
+GSMTAP_UDP_PORT = 4729
+_GSMTAP_TYPE_UM, GSMTAP_BCCH, GSMTAP_CCCH = 1, 1, 2
 
 LINKTYPE_WIRESHARK_UPPER_PDU = 252
 _EXP_PDU_TAG_END = 0
@@ -48,18 +54,29 @@ def mac_lte_frame(payload: bytes, rnti_type: int, rnti: int, sfn: int, sf: int,
     return bytes(b)
 
 
+def gsmtap_frame(payload: bytes, arfcn: int, fn: int, channel: int = GSMTAP_BCCH,
+                 timeslot: int = 0, signal_db: float = 0.0, snr_db: float = 0.0) -> bytes:
+    """One downlink GSM Um block with a GSMTAP (version 2) header."""
+    def s8(v):
+        return max(-128, min(127, int(round(v))))
+    return struct.pack(">BBBBHbbIBBBB", 2, 4, _GSMTAP_TYPE_UM, timeslot, arfcn & 0x3FFF,
+                       s8(signal_db), s8(snr_db), fn, channel, 0, 0, 0) + payload
+
+
 def rnti_type_of(kind: str) -> int:
     return {"BCH": NO_RNTI, "SI": SI_RNTI, "RAR": RA_RNTI, "PCH": P_RNTI}.get(kind, C_RNTI)
 
 
 class UdpSink:
-    def __init__(self, host: str = "127.0.0.1", port: int = MAC_LTE_UDP_PORT):
+    def __init__(self, host: str = "127.0.0.1", port: int = MAC_LTE_UDP_PORT,
+                 signature: bytes = MAC_LTE_SIGNATURE):
         self.addr = (host, port)
+        self.signature = signature
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.count = 0
 
     def send(self, frame: bytes, ts: float):
-        self.sock.sendto(MAC_LTE_SIGNATURE + frame, self.addr)
+        self.sock.sendto(self.signature + frame, self.addr)
         self.count += 1
 
     def close(self):

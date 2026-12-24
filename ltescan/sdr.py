@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -101,6 +103,15 @@ class IqSource:
     def capture(self, fc: float, fs: float, n: int, bb_filter: float | None = None) -> Capture:
         raise NotImplementedError
 
+    def stream(self, fc: float, fs: float, n: int, bb_filter: float | None = None):
+        """Pieces of n samples without end; None marks a gap (lost samples)
+        before the next piece. This fallback repeats capture(), with a gap
+        after every piece; the receivers below stream without gaps."""
+        n = max(n, int(2.0 * fs))
+        while True:
+            yield self.capture(fc, fs, n, bb_filter).x
+            yield None
+
     def describe(self) -> str:
         return type(self).__name__
 
@@ -146,19 +157,23 @@ class HackRfTransfer(IqSource):
         return f"HackRF (hackrf_transfer), LNA {self.lna} dB, VGA {self.vga} dB" + \
             (", amp on" if self.amp else "")
 
+    def _command(self, path, fc, fs, bb_filter) -> list[str]:
+        cmd = [*self.exe, "-r", path, "-f", str(int(round(self._corr(fc)))),
+               "-s", str(int(round(self._corr(fs)))),
+               "-l", str(self.lna), "-g", str(self.vga), "-a", "1" if self.amp else "0"]
+        if bb_filter:
+            cmd += ["-b", str(int(pick_bb_filter(bb_filter)))]
+        if self.serial:
+            cmd += ["-d", self.serial]
+        return cmd
+
     def capture(self, fc, fs, n, bb_filter=None) -> Capture:
         skip = int(self.settle_ms * 1e-3 * fs)
         total = n + skip
         fd, path = tempfile.mkstemp(suffix=".cs8")
         os.close(fd)
         try:
-            cmd = [*self.exe, "-r", path, "-f", str(int(round(self._corr(fc)))),
-                   "-s", str(int(round(self._corr(fs)))), "-n", str(total),
-                   "-l", str(self.lna), "-g", str(self.vga), "-a", "1" if self.amp else "0"]
-            if bb_filter:
-                cmd += ["-b", str(int(pick_bb_filter(bb_filter)))]
-            if self.serial:
-                cmd += ["-d", self.serial]
+            cmd = self._command(path, fc, fs, bb_filter) + ["-n", str(total)]
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=30 + n / fs * 4)
             raw = np.fromfile(path, dtype=np.int8)
             if raw.size < 2 * total:
@@ -171,6 +186,30 @@ class HackRfTransfer(IqSource):
                 pass
         x = cs8_to_complex(raw[2 * skip:2 * total])
         return Capture(x, fs, fc)
+
+    def stream(self, fc, fs, n, bb_filter=None):
+        if os.name == "nt":
+            # hackrf_transfer leaves stdout in text mode there, which corrupts
+            # the samples: repeated captures instead
+            yield from super().stream(fc, fs, n, bb_filter)
+            return
+        with tempfile.TemporaryFile() as err:
+            p = subprocess.Popen(self._command("-", fc, fs, bb_filter), stdout=subprocess.PIPE,
+                                 stderr=err)
+            try:
+                p.stdout.read(2 * int(self.settle_ms * 1e-3 * fs))
+                while True:
+                    raw = p.stdout.read(2 * n)
+                    if len(raw) < 2 * n:
+                        p.wait(5)
+                        err.seek(0)
+                        raise RuntimeError("hackrf_transfer stopped:\n"
+                                           + err.read().decode(errors="replace")[-800:])
+                    yield cs8_to_complex(np.frombuffer(raw, np.int8))
+            finally:
+                p.terminate()
+                p.stdout.close()
+                p.wait(5)
 
 
 class PpsClock:
@@ -360,7 +399,7 @@ class SoapySource(IqSource):
 
     SC8_ABOVE = 20e6          # USRP B2xx: 8-bit wire format above this rate
 
-    def capture(self, fc, fs, n, bb_filter=None) -> Capture:
+    def _tune(self, fc, fs, bb_filter):
         d = self.dev
         if self.uhd:
             d.set_stream_args({"WIRE": "sc8"} if fs > self.SC8_ABOVE + 1 else {})
@@ -376,6 +415,10 @@ class SoapySource(IqSource):
             bw = pick_bb_filter(bb_filter) if self.hackrf else min(max(bb_filter, 1.5e6), 56e6)
             self._set("bw", bw, d.set_bandwidth)
         self._set("freq", self._corr(fc), d.set_freq)
+
+    def capture(self, fc, fs, n, bb_filter=None) -> Capture:
+        d = self.dev
+        self._tune(fc, fs, bb_filter)
         skip = int(self.settle_ms * 1e-3 * fs)
         err = None
         for _ in range(4):
@@ -386,8 +429,68 @@ class SoapySource(IqSource):
                            f"({fs / 1e6:.2f} Msps; an overflow means the USB link or the host "
                            f"is too slow for this rate)")
 
+    def stream(self, fc, fs, n, bb_filter=None):
+        self._tune(fc, fs, bb_filter)
+        skip = int(self.settle_ms * 1e-3 * fs)
+        for x, err in self.dev.receive(n):
+            if err is not None:
+                yield None
+                continue
+            if skip:
+                x, skip = x[skip:], max(0, skip - len(x))
+            if len(x):
+                yield x
+
     def close(self):
         self.dev.close()
+
+
+def threaded(pieces, depth: int = 64):
+    """Runs a stream() in its own thread, so that decoding never holds up the
+    receiver. When the consumer falls `depth` pieces behind, pieces are
+    dropped and a gap (None) is reported."""
+    q, stop = queue.Queue(depth), threading.Event()
+    end = object()
+
+    def put(v):
+        while not stop.is_set():
+            try:
+                return q.put(v, timeout=0.2)
+            except queue.Full:
+                pass
+
+    def run():
+        lost, last = False, end
+        try:
+            for x in pieces:
+                if stop.is_set():
+                    break
+                if q.qsize() >= depth - 2:
+                    lost = True
+                    continue
+                if lost:
+                    put(None)
+                    lost = False
+                put(x)
+        except Exception as e:                       # handed over to the consumer
+            last = e
+        finally:
+            pieces.close()
+            put(last)
+
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    try:
+        while True:
+            x = q.get()
+            if x is end:
+                return
+            if isinstance(x, Exception):
+                raise x
+            yield x
+    finally:
+        stop.set()
+        th.join(10)
 
 
 def uhd_images_dir() -> str | None:

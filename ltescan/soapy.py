@@ -286,6 +286,14 @@ class Device:
                 self._check(-1, "setupStream")
         self.mtu = max(1024, int(lib.SoapySDRDevice_getStreamMTU(self.dev, self.stream)))
 
+    def _stop(self):
+        self.lib.SoapySDRDevice_deactivateStream(self.dev, self.stream, 0, 0)
+        if self.driver.lower() == "hackrf":
+            # SoapyHackRF (0.3.6) returns old buffers at once, over and over,
+            # when a stream is activated a second time: set it up anew
+            self.lib.SoapySDRDevice_closeStream(self.dev, self.stream)
+            self.stream = None
+
     def read(self, n: int, timeout_s: float = 1.0) -> tuple[np.ndarray, str | None]:
         """Read n contiguous samples. Returns (samples, None), or the samples
         read so far and the error name when the stream breaks (overflow)."""
@@ -313,8 +321,40 @@ class Device:
                     continue
                 return buf[:got], ERRORS.get(r, str(r))
         finally:
-            lib.SoapySDRDevice_deactivateStream(self.dev, self.stream, 0, 0)
+            self._stop()
         return buf, None
+
+    def receive(self, n: int, timeout_s: float = 1.0):
+        """Continuous reception: yields (n samples, None), or (None, error
+        name) where samples were lost, and goes on after an overflow."""
+        self._setup()
+        lib = self.lib
+        self._check(lib.SoapySDRDevice_activateStream(self.dev, self.stream, 0, 0, 0),
+                    "activateStream")
+        flags, t_ns = C.c_int(0), C.c_longlong(0)
+        ptr = (C.c_void_p * 1)()
+        chunk = max(self.mtu, 1 << 15)
+        failures = 0
+        try:
+            while True:
+                buf, got = np.empty(n, dtype=np.complex64), 0
+                while got < n:
+                    ptr[0] = buf.ctypes.data + 8 * got
+                    r = lib.SoapySDRDevice_readStream(
+                        self.dev, self.stream, ptr, min(chunk, n - got), C.byref(flags),
+                        C.byref(t_ns), int(timeout_s * 1e6))
+                    if r > 0:
+                        got, failures = got + r, 0
+                        continue
+                    failures += 1
+                    if failures > 5 or r not in (TIMEOUT, OVERFLOW):
+                        raise RuntimeError(f"SoapySDR stream error {ERRORS.get(r, r)}")
+                    if r == OVERFLOW:
+                        got = 0
+                        yield None, ERRORS[r]
+                yield buf, None
+        finally:
+            self._stop()
 
     def close(self):
         if not getattr(self, "dev", None):

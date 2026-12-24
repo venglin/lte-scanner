@@ -1,6 +1,6 @@
-# lte-scanner — LTE and 5G NR cell scanner and analyzer for HackRF and USRP B210
+# lte-scanner — GSM, LTE and 5G NR cell scanner and analyzer for HackRF and USRP B210
 
-A passive **LTE and 5G NR** downlink receiver for the HackRF One and the USRP B200/B210
+A passive **GSM, LTE and 5G NR** downlink receiver for the HackRF One and the USRP B200/B210
 (and its clones), written in pure Python
 (NumPy/SciPy). It finds cells, demodulates the physical layer and decodes the broadcast
 channels. It is not a full 3GPP stack.
@@ -15,7 +15,11 @@ channels. It is not a full 3GPP stack.
 - **LTE:** cell search, MIB, PDCCH blind decoding, turbo-coded PDSCH, SIB1 (PLMN, TAC,
   Cell ID), random access responses, paging, load monitoring (PDCCH and PRB use,
   active devices, CSV time series), and live export to Wireshark.
-- Built-in eNB and gNB signal generators, 116 tests, and live verification on four
+- **GSM (2G):** scan of the 900 and 1800 MHz bands (also 850 and GSM-R), BSIC, frame
+  number, System Information (PLMN, LAC, Cell ID, cell and neighbour ARFCNs), GSMTAP
+  export to Wireshark, and a gapless monitor of one cell with paging and channel
+  assignments (see [GSM](#gsm)).
+- Built-in BTS, eNB and gNB signal generators, 143 tests, and live verification on four
   Polish operators' networks.
 
 The 20 MHz HackRF is enough for NR too: an SS/PBCH block occupies 7.2 MHz even when
@@ -67,6 +71,20 @@ SS/PBCH bursts with beams, data around the SSB, the per-symbol phase of a real g
 a SIB1 broadcast with its PDCCH and PDSCH).
 The tests are built on them, and they let you run the whole chain end to end without
 hardware.
+
+### GSM
+
+| Part | What is implemented |
+|---|---|
+| Raster | ARFCNs of GSM 850, E-GSM 900, GSM-R and DCS 1800; a 20 Msps capture covers 80 carriers at once |
+| Synchronization | FCCH detection folded over the 51-multiframe, fine CFO from the FCCH tone, SCH timing with clock drift tracking |
+| Demodulation | GMSK, least-squares channel estimate from the training sequences, 16-state max-log-MAP equalizer (5 taps) |
+| SCH | BSIC (NCC, BCC) and frame number, accepted only when several SCHs agree or a BCCH block decodes |
+| BCCH | convolutional code, interleaving, 40-bit Fire code parity check, soft combining of repeated messages |
+| System Information | SI1 (cell ARFCNs), SI2/2bis/2ter (neighbours, all frequency list formats), SI3, SI4 (PLMN, LAC, Cell ID, access and paging parameters); other SI types by name, full contents in Wireshark |
+| CCCH (`gsm-monitor`) | paging requests type 1-3 (counted by identity type, identities always removed), immediate assignments (circuit/packet, timing advance), rejects, combined and non-combined CCCH in time slot 0 |
+| Monitor | continuous reception without gaps, clock drift tracking, re-acquisition after lost samples, status lines, CSV |
+| Export | GSMTAP over UDP (port 4729) and pcap, JSON |
 
 ## Installation
 
@@ -266,6 +284,16 @@ SIB1:
 Active C-RNTIs (2): 0x1234x118, 0x4321x118
 ```
 
+GSM:
+
+```bash
+ltescan gsm --band 900 --band 1800                   # whole bands
+ltescan gsm --band 900 -v --json gsm.json            # full report of every cell
+ltescan gsm --arfcn 50 --pcap bcch.pcap              # one carrier
+ltescan gsm --band 900 --driver uhd --ppm pps        # USRP, clock from a PPS input
+ltescan gsm-monitor --arfcn 50 --udp                 # follow one cell, live to Wireshark
+```
+
 ### Practical HackRF tips
 
 - **Gain**: start with `--lna 24 --vga 20`. `record` warns about clipping. A signal that
@@ -327,6 +355,62 @@ captures (`--burst`, default 0.2 s) and prints one status line per burst:
 `monitor` is not continuous reception. Each burst is captured, then decoded, so there
 are gaps between bursts (about 3 s per cycle for a 0.3 s burst with HackRF, mostly
 `hackrf_transfer` start-up and decoding).
+
+## GSM
+
+`ltescan gsm` finds GSM cells by their BCCH carriers and decodes what they broadcast:
+
+```
+ARFCN     MHz Band BSIC RX dBFS SNR dB  CFO Hz  PLMN / LAC / CI
+   12   937.4  900 25     -39.8   15.8    -145  001-01 / 4660 / 43981
+   77   950.4  900 31     -58.2    1.4    -139  001-01 / 4660 / 43982
+```
+
+- **Capture length**: 2 s by default. The BCCH sends one message per 235 ms and repeats
+  its cycle after 1.88 s, so 2 s hold every message at least once. 0.12 s is enough for
+  the BSIC alone. At 20 Msps the 900 MHz band takes 3 captures and 1800 MHz takes 5; the
+  analysis of one takes about a second.
+- **Receivers**: HackRF and USRP B200/B210 work the same way as for LTE and NR
+  (`--driver`, `--gain`, `--ppm`, `--ppm pps`). With a B210 `--rate 40e6` needs fewer
+  captures; if the USB link overflows in a 2 s capture, use a lower `--rate`. A single
+  `--arfcn` is captured at 4 Msps through a narrow filter, which also helps the HackRF's
+  8-bit ADC when strong carriers are near.
+- **Clock error**: the carriers of a BTS are accurate to 0.05 ppm, so the printed
+  "estimated receiver clock error" can be used as `--ppm` for LTE and NR as well.
+- **SNR** of strong cells saturates near 20-24 dB, the accuracy of the linear GMSK model.
+- **Wireshark**: `--udp` sends GSMTAP to 127.0.0.1:4729, which Wireshark decodes without
+  any settings (capture on loopback); `--pcap FILE` or `--pcap -` works as for LTE. The
+  GSMTAP signal level field holds dBFS, not dBm.
+- **Scope**: FCCH, SCH, BCCH and (in the monitor) the CCCH. Dedicated and traffic
+  channels are not decoded.
+
+### GSM monitor
+
+`ltescan gsm` is a one-shot scan. `ltescan gsm-monitor --arfcn N` stays on one cell and
+sends every message as soon as it is received:
+
+```
+13:03:56 FN 1487855 RX  -26.8 dBFS SNR  22.5 dB | BCCH 8/8 CCCH 77/77 load  42% | paging 13 (TMSI 15, IMSI 0) | assignments CS 0 PS 2, TA 3-3
+```
+
+- Unlike the LTE `monitor` it has **no gaps**: one carrier needs only 4 Msps, and
+  decoding takes a fraction of real time. "BCCH 8/8 CCCH 77/77" are the decoded and the
+  transmitted blocks of the interval; *load* is the share of CCCH blocks that carry a
+  message.
+- **Identities**: TMSIs and IMSIs in paging requests are zeroed before anything is
+  counted or exported, and the rest octets (which may hold a TLLI) are replaced by
+  padding. Messages of unknown type are zeroed and not exported.
+- *CS* assignments are signalling or voice channels, *PS* GPRS/EDGE. TA is the timing
+  advance of the phone, 554 m per step.
+- `--interval` sets the time per status line, `--csv FILE` logs the same numbers,
+  `--idle` also exports empty blocks, `--bsic` picks one of several cells on the ARFCN.
+- The gain is lowered before the start when the signal clips and then stays fixed. After
+  lost samples (USB overflow) the cell is acquired again within about a second.
+- With `--ppm pps` the clock error is measured once at the start; later drift is
+  followed by the receiver itself.
+- On Windows `hackrf_transfer` cannot stream to a pipe, so the monitor falls back to 2 s
+  captures with gaps; `--driver soapy` is gapless there too.
+- CCCHs on time slots 2, 4 and 6 (CCCH-CONF 2, 4, 6) are not received.
 
 ## 5G NR
 
@@ -647,7 +731,17 @@ ltescan/
     load.py     downlink occupancy from energy: TDD pattern, alignment, PRB use
     synth.py    gNB generator: SSB bursts, SIB1 and SI messages (PDCCH + PDSCH)
     report.py   NR text/JSON reports
-tests/          116 tests (unit, end-to-end on synthetic signals, Wireshark dissection,
+  gsm/          GSM
+    params.py   ARFCN raster, bands, TDMA numerology
+    coding.py   SCH and BCCH channel coding (convolutional, Fire code, interleaving)
+    modem.py    GMSK bursts, training sequences, channel estimation, equalizer
+    search.py   channelizer, FCCH search, SCH and BCCH reception, capture plan
+    si.py       System Information messages, frequency lists
+    ccch.py     paging and assignment messages, removal of identities
+    monitor.py  continuous tracking of one cell, BCCH + CCCH
+    synth.py    BTS generator
+    report.py   GSM text/JSON reports
+tests/          143 tests (unit, end-to-end on synthetic signals, Wireshark dissection,
                 SDR layer with a fake SoapySDR device)
 ```
 
@@ -668,6 +762,9 @@ Tests: `pytest -q` (1–2 min). The Wireshark tests run when `tshark` is install
   puncturing/shortening rules and the SIB1 ASN.1 structure (srsRAN);
 - DCI sizes for all bandwidths;
 - EARFCN conversions.
+
+- GSM: the frequency list formats (bit map 0, 1024/512/256/128 range, variable bit map)
+  against Wireshark's decoder, with random contents.
 
 **Tested on synthetic signals:**
 
@@ -706,6 +803,12 @@ Tests: `pytest -q` (1–2 min). The Wireshark tests run when `tshark` is install
   same values as the built-in report (SIB4 lists the NR inter-frequency carriers,
   SIB5 the LTE ones). The weak barred n78 cell shows no Type0-PDCCH even after
   combining; it probably does not broadcast SIB1.
+
+- GSM (HackRF): BCCH carriers of four operators in the 900 and 1800 MHz bands, down to
+  about 2 dB SNR for the complete System Information; exported messages dissected by
+  Wireshark without errors. `gsm-monitor` received every BCCH and
+  CCCH block of a strong cell through both HackRF drivers. GSM on a USRP is tested only
+  with a fake device so far.
 
 Parts of the specification that the live tests did not exercise are checked only
 against the built-in generator, which shares the receiver's reading of the
@@ -753,10 +856,11 @@ about −1.65 kHz, and a 60-burst `monitor` kept tracking across its switch to 3
 
 ## Legal notes
 
-The tool passively receives and decodes only **broadcast** information (MIB, SIBs,
+The tool passively receives and decodes only **broadcast** information (MIB, SIBs, GSM
+System Information,
 random access responses) that is transmitted openly to all terminals. It does not
-decode user traffic. Paging is decoded only on request (`--paging`), and the subscriber
-identities in it (S-TMSI, IMSI) are always zeroed before anything is reported or
+decode user traffic. Paging is decoded only on request (`--paging`, `gsm-monitor`), and the subscriber
+identities in it (S-TMSI, TMSI, IMSI) are always zeroed before anything is reported or
 exported. The discovered C-RNTIs and temporary C-RNTIs are short-lived radio
 identifiers that are not linked to a subscriber's identity. Receiving
 and analyzing radio signals is subject to local law (for example, rules on the secrecy

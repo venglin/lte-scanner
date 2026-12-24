@@ -480,12 +480,12 @@ CSV_FIELDS = ["time", "burst", "pci", "sfn", "rsrp_dbfs", "sinr_db", "cfi", "cce
               "c_rnti_distinct", "si", "rar", "paging", "subframes"]
 
 
-def _monitor_csv(path):
+def _monitor_csv(path, fields=CSV_FIELDS):
     import os
     new = not os.path.exists(path) or os.path.getsize(path) == 0
     f = open(path, "a", encoding="utf-8", newline="")
     if new:
-        f.write(",".join(CSV_FIELDS) + "\n")
+        f.write(",".join(fields) + "\n")
     return f
 
 
@@ -700,6 +700,244 @@ def _nr_pcap(path, cells, sib1):
     log(f"saved {sink.count} NR RRC messages to {path}")
 
 
+def cmd_gsm(a):
+    """GSM cell scan: BSIC, frame number and System Information."""
+    import json
+    from .gsm import report as rep
+    from .gsm.params import BANDS as GSM_BANDS, arfcn_to_freq
+    from .gsm.search import gsm_search, plan_captures
+    t0 = time.time()
+    only = None
+    if a.arfcn:
+        for n in a.arfcn:
+            try:
+                arfcn_to_freq(n)
+            except ValueError as e:
+                raise SystemExit(f"error: {e}")
+        only = a.arfcn
+    elif a.band:
+        only = [n for b in a.band for n in GSM_BANDS[b]]
+    cells = []                                   # (cell, host time of the capture start)
+    if a.file:
+        x, fs, fc = load_file(a, a.duration)
+        if fc is None:
+            raise SystemExit("give --freq (no .json metadata file)")
+        cells = [(c, t0) for c in gsm_search(x, fs, fc, only, a.cfo_max)]
+    else:
+        single = a.arfcn and len(a.arfcn) == 1
+        fs = a.rate or (4e6 if single else 20e6)
+        if a.freq:
+            plan = [(parse_freq(a.freq), only)]
+        elif only:
+            plan = plan_captures(only, fs)
+        else:
+            raise SystemExit("give --band, --arfcn or --freq")
+        a.rate = fs
+        dur = a.duration or 2.0
+        src = open_source(a)
+        for i, (fc, grp) in enumerate(plan):
+            log(f"capturing {dur:.2f} s @ {fc / 1e6:.3f} MHz, {fs / 1e6:.2f} Msps ...")
+            t = time.time()
+            cap = src.capture(fc, fs, int(dur * fs), bb_filter=0.75 * fs)
+            clip = max(cap.x.real.max(), -cap.x.real.min(), cap.x.imag.max(), -cap.x.imag.min())
+            if clip > 0.98:
+                log("  clipping: lower the gain (--lna/--vga or --gain) to hear weak cells")
+            found = gsm_search(cap.x, cap.fs, fc, grp, a.cfo_max)
+            cells += [(c, t) for c in found]
+            log(f"[{i + 1}/{len(plan)}] {fc / 1e6:.1f} MHz: "
+                + (", ".join(f"ARFCN {c.arfcn}" for c in found if c.confirmed) or "-"))
+    shown = [(c, t) for c, t in cells if c.confirmed or a.all]
+    hidden = len(cells) - len(shown)
+    note = (f"({hidden} detection(s) with a single SCH and no BCCH hidden; --all shows them)"
+            if hidden else "")
+    if a.pcap or a.udp:
+        _gsm_export(a, shown)
+    if a.json:
+        with open(a.json, "w", encoding="utf-8") as f:
+            json.dump([rep.to_dict(c) for c, _ in shown], f, indent=2)
+        log(f"saved {a.json}")
+    if not shown:
+        print("No GSM cell found." + (" " + note if note else ""))
+        return 1
+    order = sorted((c for c, _ in shown), key=lambda c: (c.f_ref, -c.rx_dbfs))
+    print(rep.scan_table(order))
+    if a.verbose or a.arfcn or len(order) == 1:
+        for c in order:
+            print("\n" + rep.cell_text(c))
+    if note:
+        print(note)
+    best = [c for c in order if c.blocks]
+    if best:
+        w = np.array([10 ** (min(c.snr_db, 20) / 10) for c in best])
+        print(f"estimated receiver clock error: "
+              f"{float(np.sum(w * [c.ppm for c in best]) / w.sum()):+.2f} ppm")
+    log(f"done in {time.time() - t0:.1f} s")
+    return 0
+
+
+def _gsm_sinks(a):
+    """(send(frame, time), close()) for --pcap and --udp in GSMTAP framing."""
+    from .export import PcapSink, UdpSink
+    sinks, sends = [], []
+    if a.pcap:
+        pcap = PcapSink(a.pcap)
+        sinks.append(pcap)
+        sends.append(lambda f, t: pcap.send(f, t, b"gsmtap"))
+    if a.udp:
+        host, _, port = a.udp.rpartition(":")
+        udp = UdpSink(host or "127.0.0.1", int(port), signature=b"")
+        sinks.append(udp)
+        sends.append(udp.send)
+
+    def send(frame, t):
+        for f in sends:
+            f(frame, t)
+
+    def close():
+        for k in sinks:
+            k.close()
+    return send, close
+
+
+def _gsm_export(a, cells):
+    """Decoded BCCH blocks as GSMTAP, in time order."""
+    from .export import gsmtap_frame
+    send, close = _gsm_sinks(a)
+    out = sorted(((t + b.t, c, b) for c, t in cells for b in c.blocks), key=lambda v: v[0])
+    for ts, c, b in out:
+        send(gsmtap_frame(b.data, c.arfcn, b.fn, signal_db=c.rx_dbfs, snr_db=c.snr_db), ts)
+    close()
+    log(f"exported {len(out)} BCCH blocks (GSMTAP)")
+
+
+GSM_CSV = ["time", "arfcn", "bsic", "fn", "rx_dbfs", "snr_db", "bcch_ok", "bcch_seen", "ccch_ok",
+           "ccch_seen", "ccch_load", "paging_blocks", "paged_tmsi", "paged_imsi", "assign_cs",
+           "assign_ps", "rejects", "ta_max", "lost"]
+
+
+def _gsm_status(tr, st, fn, t, csv):
+    """One status line (and CSV row) for the interval that ends at time t."""
+    clock = time.strftime("%H:%M:%S", time.localtime(t))
+    if tr.cell is None and not st.snr:
+        log(f"{clock} ARFCN {tr.arfcn}: no cell, searching ...")
+    else:
+        m, (b_ok, b_n), (c_ok, c_n) = st.messages, st.blocks["BCCH"], st.blocks["CCCH"]
+        snr = np.mean(st.snr) if st.snr else float("nan")
+        load = st.ccch_load
+        log(f"{clock} FN {fn} RX {np.mean(st.level) if st.level else float('nan'):6.1f} dBFS "
+            f"SNR {snr:5.1f} dB | BCCH {b_ok}/{b_n} CCCH {c_ok}/{c_n}"
+            + (f" load {100 * load:3.0f}%" if load is not None else "")
+            + f" | paging {m.get('PAG', 0)} (TMSI {st.tmsi}, IMSI {st.imsi})"
+            f" | assignments CS {st.cs} PS {st.ps}"
+            + (f", TA {min(st.ta)}-{max(st.ta)}" if st.ta else "")
+            + (f", rejects {m['REJ']}" if m.get("REJ") else "")
+            + (f" | sync lost {st.lost}x" if st.lost else ""))
+    if csv:
+        def f(v, fmt):
+            return format(v, fmt) if v is not None else ""
+        row = [time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t)), tr.arfcn,
+               f(tr.bsic, "o"), fn if fn is not None else "",
+               f(np.mean(st.level) if st.level else None, ".1f"),
+               f(np.mean(st.snr) if st.snr else None, ".1f"), *st.blocks["BCCH"],
+               *st.blocks["CCCH"], f(st.ccch_load, ".3f"), st.messages.get("PAG", 0), st.tmsi,
+               st.imsi, st.cs, st.ps, st.messages.get("REJ", 0), max(st.ta) if st.ta else "",
+               st.lost]
+        csv.write(",".join(str(v) for v in row) + "\n")
+        csv.flush()
+
+
+def cmd_gsm_monitor(a):
+    """Continuous reception of one GSM cell: BCCH, paging, assignments."""
+    from .export import GSMTAP_BCCH, GSMTAP_CCCH, gsmtap_frame
+    from .gsm.monitor import Stats, Tracker
+    from .gsm.params import arfcn_to_freq
+    from .gsm.search import plan_captures
+    from .sdr import threaded
+    try:
+        f_ref = arfcn_to_freq(a.arfcn)
+    except ValueError as e:
+        raise SystemExit(f"error: {e}")
+    if a.file:
+        x, fs, fc = load_file(a)
+        fc = fc or f_ref
+        n = int(0.25 * fs)
+        pieces = (x[i:i + n] for i in range(0, len(x), n))
+        t_start = time.time()
+    else:
+        fs = a.rate = a.rate or 4e6
+        (fc, _), = plan_captures([a.arfcn], fs)
+        src = open_source(a)
+        for _ in range(8):                           # the gain is fixed while streaming
+            g = src.agc_gain
+            _monitor_agc(src, src.capture(fc, fs, int(0.1 * fs), bb_filter=0.75 * fs).x)
+            if src.agc_gain == g:
+                break
+        pieces = threaded(src.stream(fc, fs, int(0.25 * fs), bb_filter=0.75 * fs))
+        t_start = None
+        log(f"receiving ARFCN {a.arfcn} ({f_ref / 1e6:.1f} MHz) at {fs / 1e6:g} Msps, "
+            "Ctrl+C stops")
+    if not (a.pcap or a.udp):
+        log("note: no --pcap/--udp given, messages are only counted")
+    csv = _monitor_csv(a.csv, GSM_CSV) if a.csv else None
+    send, close = _gsm_sinks(a)
+    tr = Tracker(a.arfcn, fs, fc, a.cfo_max, int(a.bsic, 8) if a.bsic else None)
+    total, exported, fn, described, n_in = Stats(), 0, None, False, 0
+    next_report = a.interval
+
+    def report():
+        nonlocal total
+        st, tr.stats = tr.stats, Stats()
+        _gsm_status(tr, st, fn, t_start + n_in / fs, csv)
+        for k, v in st.messages.items():
+            total.messages[k] = total.messages.get(k, 0) + v
+        for k in ("tmsi", "imsi", "cs", "ps", "lost"):
+            setattr(total, k, getattr(total, k) + getattr(st, k))
+
+    try:
+        for x in pieces:
+            if x is None:
+                tr.gap()
+                continue
+            n_in += len(x)
+            if t_start is None:
+                t_start = time.time() - len(x) / fs
+            for b in tr.feed(x):
+                fn = b.fn
+                if (a.pcap or a.udp) and (b.info.kind not in ("idle", "other") or a.idle):
+                    send(gsmtap_frame(b.data, a.arfcn, b.fn,
+                                      GSMTAP_BCCH if b.channel == "BCCH" else GSMTAP_CCCH,
+                                      signal_db=tr.cell.rx_dbfs if tr.cell else 0,
+                                      snr_db=tr.cell.snr_db if tr.cell else 0), t_start + b.t)
+                    exported += 1
+            i = tr.info
+            if not described and tr.cell and i.ci is not None:
+                described = True
+                log(f"cell: BSIC {tr.cell.ncc}{tr.cell.bcc}, PLMN {i.plmn}, LAC {i.lac}, "
+                    f"CI {i.ci}, CCCH-CONF {i.ccch_conf}, clock error {tr.cell.ppm:+.2f} ppm")
+            if n_in / fs >= next_report:
+                report()
+                next_report += a.interval
+            if a.duration and n_in / fs >= a.duration:
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        pieces.close()
+        close()
+        if t_start is not None and any(v[1] for v in tr.stats.blocks.values()):
+            report()
+        if csv:
+            csv.close()
+    m = total.messages
+    log(f"{n_in / fs:.0f} s, {sum(m.values())} blocks: SI {m.get('SI', 0)}, paging "
+        f"{m.get('PAG', 0)} (TMSI {total.tmsi}, IMSI {total.imsi}, masked), assignments CS "
+        f"{total.cs} PS {total.ps}, idle {m.get('idle', 0)}; exported {exported}")
+    if not m:
+        log(f"no GSM cell decoded on ARFCN {a.arfcn}")
+        return 1
+    return 0
+
+
 def cmd_nrload(a):
     """NR downlink PRB occupancy (energy, TDD aware) of one cell's carrier."""
     import json
@@ -894,7 +1132,7 @@ def cmd_synth(a):
 # ------------------------------------------------------------------ main
 def build_parser():
     p = argparse.ArgumentParser(prog="ltescan",
-                                description="LTE and 5G NR scanner and analyzer "
+                                description="GSM, LTE and 5G NR scanner and analyzer "
                                             "for HackRF and USRP B210")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -1045,6 +1283,52 @@ def build_parser():
     add_sdr_args(s)
     add_file_args(s)
     s.set_defaults(func=cmd_nrload)
+
+    s = sub.add_parser("gsm", help="GSM: find cells, decode BSIC and System Information "
+                                   "(operator, LAC, cell id, neighbours)")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--band", action="append", choices=["850", "900", "gsmr", "1800"],
+                   help="scan a whole band (repeatable); 900 is E-GSM, gsmr the railway band")
+    g.add_argument("--arfcn", type=int, action="append", help="only this ARFCN (repeatable)")
+    s.add_argument("--freq", help="capture centre frequency (every ARFCN inside is searched)")
+    s.add_argument("--rate", type=float, default=None,
+                   help="sample rate (default 20 Msps, 4 Msps for a single --arfcn)")
+    s.add_argument("--duration", type=float, default=None,
+                   help="capture length [s] (default 2.0: every System Information message "
+                        "comes at least once in 1.9 s; with --file the whole file)")
+    s.add_argument("--cfo-max", type=float, default=None,
+                   help="CFO search range [Hz] (default: 20 ppm of the frequency)")
+    s.add_argument("--all", action="store_true",
+                   help="also show detections with a single SCH and no BCCH (may be false)")
+    s.add_argument("--verbose", "-v", action="store_true", help="full report of every cell")
+    s.add_argument("--json", help="save results to JSON")
+    s.add_argument("--pcap", metavar="FILE",
+                   help="write the BCCH blocks to a pcap file ('-' = stdout) in GSMTAP framing")
+    s.add_argument("--udp", nargs="?", const="127.0.0.1:4729", metavar="HOST:PORT",
+                   help="send the BCCH blocks as GSMTAP over UDP (default 127.0.0.1:4729)")
+    add_sdr_args(s)
+    add_file_args(s)
+    s.set_defaults(func=cmd_gsm)
+
+    s = sub.add_parser("gsm-monitor", help="GSM: receive one cell without gaps: System "
+                                           "Information, paging and channel assignments")
+    s.add_argument("--arfcn", type=int, required=True, help="BCCH carrier (see ltescan gsm)")
+    s.add_argument("--bsic", metavar="NB", help="only the cell with this BSIC, e.g. 25")
+    s.add_argument("--duration", type=float, default=0, help="seconds (0 = until Ctrl+C)")
+    s.add_argument("--interval", type=float, default=2.0, help="seconds per status line")
+    s.add_argument("--rate", type=float, default=None, help="sample rate (default 4 Msps)")
+    s.add_argument("--cfo-max", type=float, default=None,
+                   help="CFO search range [Hz] (default: 20 ppm of the frequency)")
+    s.add_argument("--idle", action="store_true",
+                   help="also export empty paging and fill blocks")
+    s.add_argument("--csv", metavar="FILE", help="append one line per interval to a CSV file")
+    s.add_argument("--pcap", metavar="FILE",
+                   help="write the messages to a pcap file ('-' = stdout) in GSMTAP framing")
+    s.add_argument("--udp", nargs="?", const="127.0.0.1:4729", metavar="HOST:PORT",
+                   help="send the messages as GSMTAP over UDP (default 127.0.0.1:4729)")
+    add_sdr_args(s)
+    add_file_args(s)
+    s.set_defaults(func=cmd_gsm_monitor)
 
     s = sub.add_parser("synth", help="generate a synthetic LTE signal for testing")
     s.add_argument("--out", required=True)
