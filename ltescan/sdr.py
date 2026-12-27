@@ -295,6 +295,29 @@ class PpsClock:
             self.sleep(0.05)
 
 
+# Where the PPS may be: 'external' is the PPS connector of a B2x0. Some FPGA images for B210
+# clones put the on-board GPS module's PPS on 'gpsdo' only, others merge both into either.
+PPS_SOURCES = ("external", "gpsdo")
+
+
+def select_pps(dev, timeout: float = 3.5) -> str:
+    """Set the first time source that has regular 1 s edges; returns its name."""
+    names = [n for n in PPS_SOURCES if n in dev.time_sources()]
+    if not names:
+        raise RuntimeError(f"{dev.hardware or dev.driver} has no external time (PPS) input")
+    for name in names:
+        dev.set_time_source(name)
+        clk = PpsClock(lambda: dev.hardware_time("PPS"))
+        t0 = clk.clock()
+        while clk.clock() - t0 < timeout:
+            clk.poll()
+            if clk.estimate(1) is not None:
+                return name
+            clk.sleep(0.05)
+    raise RuntimeError(f"no PPS edges on time source {' or '.join(names)} (is the GPS receiving? "
+                       "its PPS output usually starts only with a position fix)")
+
+
 class SoapySource(IqSource):
     """Any SoapySDR device through the SoapySDR C library (ctypes, so no
     Python bindings are needed): a HackRF (SoapyHackRF, LNA/VGA/AMP gains),
@@ -358,18 +381,17 @@ class SoapySource(IqSource):
                f"(range {self.gain_lo:.0f}-{self.gain_hi:.0f}), up to {self.max_rate / 1e6:g} Msps"
 
     def start_pps(self, seconds: float = 10.0):
-        """Measure the clock error from the 1PPS input (time_source=external)
+        """Measure the clock error from the 1PPS input (see PPS_SOURCES)
         for `seconds`, then keep it up to date between captures."""
         d = self.dev
-        if "external" not in d.time_sources():
-            raise RuntimeError(f"{d.hardware or d.driver} has no external time (PPS) input")
-        d.set_time_source("external")
+        name = select_pps(d)
         self.pps = PpsClock(lambda: d.hardware_time("PPS"))
         self.ppm = self.pps.measure(seconds)
         self.pps_seconds = seconds
         self._pps_lost = False
         if self.log:
-            self.log(f"PPS: clock error {self.ppm:+.3f} ppm ({seconds:g} s of edges)")
+            self.log(f"PPS: clock error {self.ppm:+.3f} ppm ({seconds:g} s of edges, "
+                     f"time source {name})")
         return self.ppm
 
     PPS_UPDATE = 0.01         # ppm: smaller changes are not worth a retune

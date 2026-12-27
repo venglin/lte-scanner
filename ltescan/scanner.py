@@ -176,7 +176,7 @@ class Scanner:
             from .dsp import mix
             rx.x192 = mix(rx.x192, -centre, BASE_RATE)
         from .sync import cell_search
-        cells = cell_search(rx.x192, cfo_max=span, cfo_step=step)
+        cells = cell_search(rx.x192, cfo_max=span, cfo_step=step, tentative=True)
         reps = []
         for cell in cells:
             cell.cfo += centre

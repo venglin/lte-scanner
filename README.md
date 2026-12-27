@@ -146,7 +146,8 @@ install SoapySDR, SoapyUHD and UHD from the distribution or conda; for Homebrew 
 - **Clock**: the B210 TCXO is far better than the HackRF crystal (the test unit was off
   by about −0.9 ppm), so `--ppm` is rarely needed.
 - **PPS clock correction** (`--ppm pps`): with a 1PPS signal on the external time input
-  (`time_source=external`), for example from a GPS module that is not a GPSDO, `ltescan`
+  (`time_source=external`, or `gpsdo` where the FPGA image of a B210 clone puts its on-board
+  GPS module; both are tried), for example from a GPS module that is not a GPSDO, `ltescan`
   measures the clock error instead of guessing it. The device time counts ticks of the
   master clock, which comes from the same TCXO as the LO, so the time latched at each PPS
   edge advances by (1 + ppm·10⁻⁶) s per second. A fit over `--pps-time` seconds (default

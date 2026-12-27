@@ -188,17 +188,19 @@ def cmd_record(a):
 
 def cmd_pps(a):
     """The receiver's clock error from its PPS input, edge by edge."""
-    from .sdr import PpsClock
+    from .sdr import PpsClock, select_pps
     a.ppm = 0.0
     src = open_source(a)
     d = getattr(src, "dev", None)
     if d is None or not hasattr(d, "time_sources"):
         raise SystemExit("error: this receiver has no PPS input (needs a USRP: --driver uhd)")
-    if "external" not in d.time_sources():
-        raise SystemExit(f"error: {d.hardware or d.driver} has no external time (PPS) input")
-    d.set_time_source("external")
     if a.rate:
         d.set_rate(a.rate)
+    try:
+        name = select_pps(d)
+    except RuntimeError as e:
+        raise SystemExit(f"error: {e}")
+    log(f"PPS found on time source '{name}'")
     clk = PpsClock(lambda: d.hardware_time("PPS"), window=a.window)
     log(f"reading PPS edges for {a.duration:g} s (estimate over the last {a.window:g} s) ...")
     print(f"{'t [s]':>6} {'edge':>5} {'interval [s]':>14} {'ppm (1 s)':>10} {'ppm (fit)':>10}")
@@ -222,7 +224,7 @@ def cmd_pps(a):
             print(f"{time.monotonic() - t0:6.1f} {k:5d} {iv:>14} {one:>10} "
                   f"{f'{fit:+.4f}' if fit is not None else '':>10}", flush=True)
         elif clk.last_edge is None and time.monotonic() - t0 > 3:
-            raise SystemExit("error: no PPS edges on the external time input (is the GPS "
+            raise SystemExit("error: no PPS edges on the time input (is the GPS "
                              "receiving? its PPS output usually starts only with a fix)")
         elif clk.lost() and not lost:
             log("no PPS edge for 3 s")
@@ -302,7 +304,7 @@ def cmd_cell(a):
         t_start = read_iq(a.file, a.format, max_samples=1)[1].get("start_time", time.time())
     cfo_max = a.cfo_max or auto_cfo_max(fc)
     rx = LteReceiver(x, fs, fc, cfo_max=cfo_max)
-    cells = rx.search()
+    cells = rx.search(tentative=True)
     if a.pci is not None:
         cells = [c for c in cells if c.n_id == a.pci]
     if not cells:
@@ -330,12 +332,12 @@ def cmd_cell(a):
                 ex.t0 = time.time()
             cap = src.capture(fc, wide, int(a.duration * wide), bb_filter=wide)
             rx2 = LteReceiver(cap.x, cap.fs, fc, cfo_max=cfo_max)
-            c2 = [c for c in rx2.search() if c.n_id == cell.n_id]
+            c2 = [c for c in rx2.search(tentative=True) if c.n_id == cell.n_id]
             if c2:
                 rep = rx2.analyze(c2[0], decode_sib=True, rnti_discovery=a.rnti,
                                   max_subframes=a.max_subframes, **kw)
         log(f"analysis of PCI {cell.n_id}: {time.time() - t0:.1f} s")
-        if i and rep.mib is None and not a.all:
+        if (i or cell.tentative) and rep.mib is None and not a.all:
             # weaker PSS/SSS detection that no PBCH CRC confirms: may be a
             # residue of the strongest cell, so keep it to a single line
             unconfirmed.append(cell)
@@ -352,6 +354,8 @@ def cmd_cell(a):
                                  np.concatenate(d["frame"], axis=0),
                                  d.get("pbch"), d.get("pdsch"), d.get("h"))
                 log(f"plots saved in {a.plot}")
+    if not reports:
+        print("No LTE cell found.")
     if unconfirmed:
         print()
         print("Unconfirmed weaker detections (PSS/SSS only, MIB not decoded; show with --all): "
@@ -363,7 +367,7 @@ def cmd_cell(a):
     if ex:
         ex.close()
         log(f"exported {ex.count} PDUs")
-    return 0
+    return 0 if reports else 1
 
 
 def cmd_monitor(a):

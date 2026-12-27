@@ -20,6 +20,7 @@ HALF_FRAME = 9600
 SUBFRAME = 1920
 FRAME = 19200
 SSS_MARGIN_MIN = 1.5
+SSS_MARGIN_TENTATIVE = 1.05      # good enough only if the MIB confirms the cell
 
 
 @lru_cache(maxsize=3)
@@ -51,6 +52,7 @@ class CellSync:
     sss_metric: float
     pss_positions: list = field(default_factory=list)
     sss_margin: float = 0.0
+    tentative: bool = False    # below SSS_MARGIN_MIN: real only if its MIB decodes
 
     @property
     def n_id_1(self):
@@ -263,7 +265,7 @@ def cancel_sync(xc: np.ndarray, cell: CellSync) -> np.ndarray:
 
 def cell_search(x: np.ndarray, cfo_max: float = 40e3, cfo_step: float = 5e3,
                 pmr_min: float = 6.0, sss_min: float | None = None,
-                max_cells: int = 6) -> list[CellSync]:
+                max_cells: int = 6, tentative: bool = False) -> list[CellSync]:
     """Full cell search on a 1.92 Msps buffer. Returns detected cells,
     strongest first.
 
@@ -272,7 +274,13 @@ def cell_search(x: np.ndarray, cfo_max: float = 40e3, cfo_step: float = 5e3,
     cell is found, its PSS/SSS are cancelled from the signal and the search
     is repeated only around its CFO. This suppresses the cross-root and
     time/frequency ambiguity sidelobes of a strong cell's Zadoff-Chu PSS
-    that would otherwise show up as phantom neighbour cells."""
+    that would otherwise show up as phantom neighbour cells.
+
+    Synchronised cells with the same N_ID_2 share one PSS peak, and with
+    similar power neither SSS stands out: the margin test then rejects a
+    strong carrier altogether. With `tentative`, a search that finds nothing
+    is repeated with a low margin; the cell is marked `tentative` and the
+    caller must confirm it (the MIB CRC depends on the cell id)."""
     cells: list[CellSync] = []
     hits = pss_search(x, cfo_max, cfo_step)
     first = None
@@ -282,6 +290,14 @@ def cell_search(x: np.ndarray, cfo_max: float = 40e3, cfo_step: float = 5e3,
         first = _try_hit(x, hit, sss_min, None, cfo_max)
         if first is not None:
             break
+    if first is None and tentative:
+        for hit in hits:
+            if hit.pmr < pmr_min:
+                continue
+            first = _try_hit(x, hit, sss_min, None, cfo_max, SSS_MARGIN_TENTATIVE)
+            if first is not None:
+                first.tentative = True
+                break
     if first is None:
         return cells
     cells.append(first)
@@ -338,7 +354,8 @@ def _refine_pss(x: np.ndarray, n_id_2: int, pos: int, cfo: float, win: int = 80)
     return p0, float(acc[i] / cnt)
 
 
-def _try_hit(x, hit: PssHit, sss_min, hyps=None, cfo_max: float = 40e3) -> CellSync | None:
+def _try_hit(x, hit: PssHit, sss_min, hyps=None, cfo_max: float = 40e3,
+             margin_min: float | None = None) -> CellSync | None:
     # A Zadoff-Chu PSS shifted by an integer number of subcarriers looks
     # like a time-shifted PSS, so the coarse search may lock k*15 kHz away
     # from the true offset. Test those alternatives and let the SSS (which
@@ -368,7 +385,7 @@ def _try_hit(x, hit: PssHit, sss_min, hyps=None, cfo_max: float = 40e3) -> CellS
     # the winning N_ID_1 must clearly beat every other one: genuine cells
     # give a margin of ~2 (>=1.58 even at -6 dB SNR), sidelobes and
     # interference stay below ~1.35
-    if cell.sss_margin < SSS_MARGIN_MIN:
+    if cell.sss_margin < (SSS_MARGIN_MIN if margin_min is None else margin_min):
         return None
     # refine CFO with CP correlation (only meaningful for a dominant cell)
     if cell.pss_metric > 0.3:

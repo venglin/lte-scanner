@@ -282,6 +282,26 @@ def test_soapy_source_pps_tracking(fake, monkeypatch):
     assert any("no edges" in x for x in logs) and s.ppm == pytest.approx(-1.3, abs=0.02)
 
 
+@pytest.mark.parametrize("live", ["external", "gpsdo", None])
+def test_pps_source_fallback(fake, monkeypatch, live):
+    ft = FakeTime()
+    monkeypatch.setattr(sdr.time, "monotonic", ft.monotonic)
+    monkeypatch.setattr(sdr.time, "sleep", ft.sleep)
+    m = PpsModel(ft, ppm=-0.9)
+    m.on = False
+    made = fake("b200")
+    s = sdr.SoapySource("driver=uhd", settle_ms=0)
+    d = made[0]
+    d.time_sources = lambda: ["none", "internal", "external", "gpsdo"]
+    d.set_time_source = lambda name: setattr(m, "on", name == live)
+    d.hardware_time = lambda what="": m.read()
+    if live is None:
+        with pytest.raises(RuntimeError, match="external or gpsdo"):
+            s.start_pps(5)
+    else:
+        assert s.start_pps(5) == pytest.approx(-0.9, abs=0.02) and m.on
+
+
 def test_pps_needs_external_time_input(fake):
     fake("hackrf")
     s = sdr.SoapySource("driver=hackrf")
