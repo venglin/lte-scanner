@@ -1,5 +1,7 @@
 """SDR layer without hardware: SoapySDR sources (HackRF / USRP B2xx) driven
 through a fake device, driver selection, UHD image lookup, monitor AGC."""
+import os
+
 import numpy as np
 import pytest
 
@@ -51,6 +53,7 @@ class FakeDevice:
 @pytest.fixture
 def fake(monkeypatch):
     made = []
+    monkeypatch.setattr(soapy, "uhd_raw_io", lambda: False)
 
     def make(driver="b200", errors=()):
         def factory(args, channel=0, stream_args=None):
@@ -79,6 +82,28 @@ def test_usrp_source_gain_wire_format_and_retune(fake):
     assert d.stream_args == {"WIRE": "sc8"}              # 8-bit samples above 20 Msps
     s.agc_gain = 100
     assert s.agc_gain == 76 and d.gains[None] == 76      # clipped to the range
+
+
+def test_usrp_with_raw_io_keeps_16_bit_samples(fake, monkeypatch):
+    made = fake("b200")
+    monkeypatch.setattr(soapy, "uhd_raw_io", lambda: True)
+    s = sdr.SoapySource("driver=uhd,type=b200,num_recv_frames=64", settle_ms=1)
+    assert s.max_rate == 56e6
+    assert s.args == "driver=uhd,type=b200,num_recv_frames=64,recv_frame_size=16360"
+    s.capture(810e6, 40e6, 1000)
+    assert made[0].stream_args == {}
+
+
+def test_raw_io_detection(tmp_path, monkeypatch):
+    monkeypatch.setattr(soapy, "find_library", lambda: str(tmp_path / "SoapySDR.dll"))
+    monkeypatch.delenv("UHD_USB_RAW_IO", raising=False)
+    assert not soapy.uhd_raw_io()                        # no uhd.dll there
+    (tmp_path / "uhd.dll").write_bytes(b"\0libusb_open\0")
+    assert not soapy.uhd_raw_io()
+    (tmp_path / "uhd.dll").write_bytes(b"\0libusb_endpoint_set_raw_io\0")
+    assert soapy.uhd_raw_io() == (os.name == "nt")
+    monkeypatch.setenv("UHD_USB_RAW_IO", "0")
+    assert not soapy.uhd_raw_io()
 
 
 def test_hackrf_through_soapy_uses_gain_elements(fake):

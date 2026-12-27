@@ -143,6 +143,11 @@ install SoapySDR, SoapyUHD and UHD from the distribution or conda; for Homebrew 
   (`WIRE=sc8`), which runs at 30.72 and 40 Msps. 15 and 20 MHz LTE cells are then
   captured at the native 30.72 Msps instead of 20 Msps, `nr --rate 40e6` sees more GSCNs
   per capture and `nrload --sweep --rate 40e6` measures a 100 MHz carrier in 4 pieces.
+- **16-bit samples up to 56 Msps on Windows** need a UHD that reads USB in WinUSB's RAW_IO
+  mode: UHD 4.11 with [this change](https://github.com/EttusResearch/uhd/pull/961) and
+  libusb 1.0.30, plus SoapySDR and SoapyUHD built against it, all in one folder. Set
+  `SOAPY_SDR_LIB` to that `SoapySDR.dll`; `ltescan` recognises the UHD next to it, keeps
+  16 bits at every rate and allows `--rate` up to 56e6. PothosSDR stays as it is.
 - **Clock**: the B210 TCXO is far better than the HackRF crystal (the test unit was off
   by about −0.9 ppm), so `--ppm` is rarely needed.
 - **PPS clock correction** (`--ppm pps`): with a 1PPS signal on the external time input

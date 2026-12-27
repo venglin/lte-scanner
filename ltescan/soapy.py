@@ -155,6 +155,20 @@ def _str(lib, p) -> str:
     return s
 
 
+def uhd_raw_io() -> bool:
+    """Does the uhd.dll next to the SoapySDR library read USB with WinUSB's
+    RAW_IO mode? Such a build imports the libusb (1.0.30+) function by name.
+    Without it Windows has one USB read in flight at a time, which stops
+    16-bit samples from a B210 at ~20-35 Msps."""
+    path = find_library()
+    if os.name != "nt" or not path or os.environ.get("UHD_USB_RAW_IO") == "0":
+        return False
+    try:
+        return b"libusb_endpoint_set_raw_io" in (Path(path).parent / "uhd.dll").read_bytes()
+    except OSError:
+        return False
+
+
 def enumerate_devices(args: str = "") -> list[dict]:
     lib = library()
     n = C.c_size_t()

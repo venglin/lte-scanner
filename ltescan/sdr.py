@@ -330,6 +330,9 @@ class SoapySource(IqSource):
         from . import soapy
         if serial:
             args += f",serial={serial}"
+        self.raw_io = "driver=uhd" in args and soapy.uhd_raw_io()
+        if self.raw_io:
+            args += "".join(f",{k}={v}" for k, v in self.RAW_IO_ARGS.items() if k not in args)
         self.args = args
         self.dev = soapy.Device(args, channel)
         self.ppm = ppm
@@ -350,8 +353,9 @@ class SoapySource(IqSource):
             self.agc_name, self.agc_step = "RX", 6
         self.uhd = self.dev.driver.lower() in ("b200", "uhd")
         if self.uhd:
-            # 16-bit samples over USB reach ~20 Msps, 8-bit (WIRE=sc8) 40 Msps
-            self.max_rate = self.SC8_ABOVE * 2
+            # 16-bit samples over USB reach ~20 Msps, 8-bit (WIRE=sc8) 40 Msps;
+            # with RAW_IO 16-bit samples reach the AD9361's full bandwidth
+            self.max_rate = 56e6 if self.raw_io else self.SC8_ABOVE * 2
         if antenna:
             self.dev.set_antenna(antenna)
 
@@ -419,12 +423,14 @@ class SoapySource(IqSource):
             fn(value)
             self._last[key] = value
 
-    SC8_ABOVE = 20e6          # USRP B2xx: 8-bit wire format above this rate
+    SC8_ABOVE = 20e6          # USRP B2xx: 8-bit wire format above this rate (without RAW_IO)
+    RAW_IO_ARGS = {"recv_frame_size": 16360, "num_recv_frames": 512}
 
     def _tune(self, fc, fs, bb_filter):
         d = self.dev
         if self.uhd:
-            d.set_stream_args({"WIRE": "sc8"} if fs > self.SC8_ABOVE + 1 else {})
+            sc8 = fs > self.SC8_ABOVE + 1 and not self.raw_io
+            d.set_stream_args({"WIRE": "sc8"} if sc8 else {})
         if self.pps:
             self._track_pps()
         rate = self._corr(fs)
