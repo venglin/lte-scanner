@@ -138,16 +138,17 @@ install SoapySDR, SoapyUHD and UHD from the distribution or conda; for Homebrew 
   53 dB); `--antenna RX2|TX/RX` (default RX2); `--channel 0|1` selects RF A or RF B;
   `--device-args` passes SoapySDR arguments, e.g. `driver=uhd,serial=...`. The monitors'
   clipping AGC lowers `--gain` the way it lowers the HackRF VGA.
-- **Sample rates**: up to 20 Msps with 16-bit samples over USB 3. Above that the USB
-  link of the test unit overflowed, so `ltescan` switches to UHD's 8-bit wire format
-  (`WIRE=sc8`), which runs at 30.72 and 40 Msps. 15 and 20 MHz LTE cells are then
-  captured at the native 30.72 Msps instead of 20 Msps, `nr --rate 40e6` sees more GSCNs
-  per capture and `nrload --sweep --rate 40e6` measures a 100 MHz carrier in 4 pieces.
-- **16-bit samples up to 56 Msps on Windows** need a UHD that reads USB in WinUSB's RAW_IO
+- **Sample rates**: up to 40 Msps over USB 3. 15 and 20 MHz LTE cells are then captured at the
+  native 30.72 Msps instead of 20 Msps, `nr --rate 40e6` sees more GSCNs per capture and
+  `nrload --sweep --rate 40e6` measures a 100 MHz carrier in 4 pieces.
+- **Sample format**: 16-bit samples up to 20 Msps. Above that Linux and macOS use UHD's 8-bit
+  wire format (`WIRE=sc8`). Windows keeps 16 bits: `ltescan` asks for 16360-byte USB frames
+  and 3834 samples per packet, so that each packet takes one USB read instead of two.
+- **Up to 56 Msps on Windows** needs a UHD that reads USB in WinUSB's RAW_IO
   mode: UHD 4.11 with [this change](https://github.com/EttusResearch/uhd/pull/961) and
   libusb 1.0.30, plus SoapySDR and SoapyUHD built against it, all in one folder. Set
-  `SOAPY_SDR_LIB` to that `SoapySDR.dll`; `ltescan` recognises the UHD next to it, keeps
-  16 bits at every rate and allows `--rate` up to 56e6. PothosSDR stays as it is.
+  `SOAPY_SDR_LIB` to that `SoapySDR.dll`; `ltescan` recognises the UHD next to it and allows
+  `--rate` up to 56e6. PothosSDR stays as it is.
 - **Clock**: the B210 TCXO is far better than the HackRF crystal (the test unit was off
   by about −0.9 ppm), so `--ppm` is rarely needed.
 - **PPS clock correction** (`--ppm pps`): with a 1PPS signal on the external time input

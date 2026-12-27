@@ -14,6 +14,8 @@ from pathlib import Path
 
 import numpy as np
 
+WINDOWS = os.name == "nt"
+
 # HackRF MAX2837 baseband filter bandwidths (Hz)
 HACKRF_BB_FILTERS = [1.75e6, 2.5e6, 3.5e6, 5e6, 5.5e6, 6e6, 7e6, 8e6, 9e6, 10e6, 12e6,
                      14e6, 15e6, 20e6, 24e6, 28e6]
@@ -330,9 +332,12 @@ class SoapySource(IqSource):
         from . import soapy
         if serial:
             args += f",serial={serial}"
-        self.raw_io = "driver=uhd" in args and soapy.uhd_raw_io()
-        if self.raw_io:
-            args += "".join(f",{k}={v}" for k, v in self.RAW_IO_ARGS.items() if k not in args)
+        raw_io = "driver=uhd" in args and soapy.uhd_raw_io()
+        if raw_io or ("driver=uhd" in args and WINDOWS):
+            args += "".join(f",{k}={v}" for k, v in self.BIG_FRAME_ARGS.items() if k not in args)
+        # Windows without RAW_IO: 16 bits only in big frames, with packets of one USB read
+        self.one_read = not raw_io and WINDOWS and "recv_frame_size=16360" in args
+        self.sc16_only = raw_io or self.one_read
         self.args = args
         self.dev = soapy.Device(args, channel)
         self.ppm = ppm
@@ -354,8 +359,9 @@ class SoapySource(IqSource):
         self.uhd = self.dev.driver.lower() in ("b200", "uhd")
         if self.uhd:
             # 16-bit samples over USB reach ~20 Msps, 8-bit (WIRE=sc8) 40 Msps;
-            # with RAW_IO 16-bit samples reach the AD9361's full bandwidth
-            self.max_rate = 56e6 if self.raw_io else self.SC8_ABOVE * 2
+            # with RAW_IO 16-bit samples reach the AD9361's full bandwidth. Without it 56 Msps
+            # overflows now and then, and UHD 4.0 (PothosSDR) may not start again after that
+            self.max_rate = 56e6 if raw_io else self.SC8_ABOVE * 2
         if antenna:
             self.dev.set_antenna(antenna)
 
@@ -423,14 +429,20 @@ class SoapySource(IqSource):
             fn(value)
             self._last[key] = value
 
-    SC8_ABOVE = 20e6          # USRP B2xx: 8-bit wire format above this rate (without RAW_IO)
-    RAW_IO_ARGS = {"recv_frame_size": 16360, "num_recv_frames": 512}
+    SC8_ABOVE = 20e6          # USRP B2xx: 8-bit wire format above this rate (unless sc16_only)
+    BIG_FRAME_ARGS = {"recv_frame_size": 16360, "num_recv_frames": 512}
+    # WinUSB without RAW_IO does ~20000 reads/s, and a packet that fills the 16360-byte
+    # frame costs two; 3834 samples (15352 bytes) end within the first 15360 bytes: one
+    ONE_READ_ARGS = {"spp": 3834}
 
     def _tune(self, fc, fs, bb_filter):
         d = self.dev
         if self.uhd:
-            sc8 = fs > self.SC8_ABOVE + 1 and not self.raw_io
-            d.set_stream_args({"WIRE": "sc8"} if sc8 else {})
+            stream_args = {}
+            if fs > self.SC8_ABOVE + 1:
+                stream_args = (self.ONE_READ_ARGS if self.one_read else
+                               {} if self.sc16_only else {"WIRE": "sc8"})
+            d.set_stream_args(stream_args)
         if self.pps:
             self._track_pps()
         rate = self._corr(fs)

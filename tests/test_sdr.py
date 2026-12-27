@@ -65,8 +65,9 @@ def fake(monkeypatch):
     return make
 
 
-def test_usrp_source_gain_wire_format_and_retune(fake):
+def test_usrp_source_gain_wire_format_and_retune(fake, monkeypatch):
     made = fake("b200")
+    monkeypatch.setattr(sdr, "WINDOWS", False)
     s = sdr.SoapySource("driver=uhd,type=b200", gain=None, antenna="RX2", settle_ms=1)
     d = made[0]
     assert s.agc_gain == pytest.approx(0.7 * 76)          # default: 70 % of the range
@@ -92,6 +93,21 @@ def test_usrp_with_raw_io_keeps_16_bit_samples(fake, monkeypatch):
     assert s.args == "driver=uhd,type=b200,num_recv_frames=64,recv_frame_size=16360"
     s.capture(810e6, 40e6, 1000)
     assert made[0].stream_args == {}
+
+
+def test_usrp_on_windows_without_raw_io(fake, monkeypatch):
+    made = fake("b200")
+    monkeypatch.setattr(sdr, "WINDOWS", True)
+    s = sdr.SoapySource("driver=uhd,type=b200", settle_ms=1)
+    assert s.max_rate == 40e6
+    assert s.args == "driver=uhd,type=b200,recv_frame_size=16360,num_recv_frames=512"
+    s.capture(810e6, 15.36e6, 1000)
+    assert made[0].stream_args == {}
+    s.capture(810e6, 40e6, 1000)
+    assert made[0].stream_args == {"spp": 3834}          # 16 bits, one USB read per packet
+    s = sdr.SoapySource("driver=uhd,recv_frame_size=8176", settle_ms=1)
+    s.capture(810e6, 40e6, 1000)
+    assert s.max_rate == 40e6 and made[1].stream_args == {"WIRE": "sc8"}   # the user's smaller frame
 
 
 def test_raw_io_detection(tmp_path, monkeypatch):
